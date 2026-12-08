@@ -13,10 +13,12 @@ Get the latest build from **[Releases](https://github.com/aaronpon/opclaude/rele
 
 | System | File |
 |---|---|
-| Windows 10/11 | `opclaude_<version>_x64-setup.exe` |
+| Windows 10/11 | `opclaude_<version>_x64-setup.exe` (installer) or `opclaude_<version>_x64_portable.exe` |
 | macOS (Apple Silicon) | `opclaude_<version>_aarch64.dmg` |
 | macOS (Intel) | `opclaude_<version>_x64.dmg` |
 | Linux | `.AppImage`, `.deb` or `.rpm` |
+
+The release workflow builds the macOS and Linux files. If a release doesn't have them yet, [build from source](#build-from-source).
 
 The builds aren't code-signed. On Windows, SmartScreen asks you to confirm: choose **More info → Run anyway**. On macOS, open the app the first time with **right-click → Open**.
 
