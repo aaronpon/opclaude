@@ -4,6 +4,7 @@
 mod checkpoint;
 mod claude_binary;
 mod commands;
+mod nav_guard;
 mod process;
 
 use checkpoint::state::CheckpointState;
@@ -22,13 +23,24 @@ use commands::claude::{
     clear_checkpoint_manager, continue_claude_code, create_checkpoint, create_project,
     execute_claude_code, find_claude_md_files, fork_from_checkpoint, get_checkpoint_diff,
     get_checkpoint_settings, get_checkpoint_state_stats, get_claude_session_output,
-    get_claude_settings, get_home_directory, get_hooks_config, get_project_sessions,
+    get_claude_models, get_claude_settings, get_home_directory, get_hooks_config, get_project_sessions,
     get_recently_modified_files, get_session_timeline, get_system_prompt, list_checkpoints,
-    list_directory_contents, list_projects, list_running_claude_sessions, load_session_history,
+    list_directory_contents, list_projects, list_running_claude_sessions, load_session_history, locate_session,
     open_new_session, read_claude_md_file, restore_checkpoint, resume_claude_code,
     save_claude_md_file, save_claude_settings, save_system_prompt, search_files,
     track_checkpoint_message, track_session_messages, update_checkpoint_settings,
     update_hooks_config, validate_hook_command, ClaudeProcessState,
+};
+use commands::cswap::get_cswap_status;
+use commands::browser::{browser_control_status, browser_set_enabled, BrowserState};
+use commands::auto_switch::{
+    autoswitch_get_settings, autoswitch_save_settings, autoswitch_set_enabled, autoswitch_status,
+    cswap_switch_best, cswap_switch_to, AutoSwitchState,
+};
+use commands::telegram::{live_session_turn_open, telegram_status, LiveSessionState};
+use commands::telegram_bridge::{telegram_bridge_status, telegram_set_mode, BridgeState};
+use commands::remote_control::{
+    remote_control_status, start_remote_control, stop_remote_control, RemoteControlState,
 };
 use commands::mcp::{
     mcp_add, mcp_add_from_claude_desktop, mcp_add_json, mcp_get, mcp_get_server_status, mcp_list,
@@ -58,6 +70,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
+        .plugin(nav_guard::init())
         .setup(|app| {
             // Initialize agents database
             let conn = init_database(&app.handle()).expect("Failed to initialize agents database");
@@ -147,6 +160,36 @@ fn main() {
             // Initialize Claude process state
             app.manage(ClaudeProcessState::default());
 
+            // Remote Control servers started from the status bar
+            app.manage(RemoteControlState::default());
+            app.manage(LiveSessionState::default());
+
+            // opcode's own Telegram bridge; its settings live in the app data folder
+            let bridge_config = app
+                .path()
+                .app_data_dir()
+                .map(|dir| dir.join("telegram.json"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("telegram.json"));
+            app.manage(BridgeState::new(bridge_config));
+            commands::telegram_bridge::start(app.handle().clone());
+
+            // claude-swap auto-switch, run here instead of in a separate window
+            let autoswitch_config = app
+                .path()
+                .app_data_dir()
+                .map(|dir| dir.join("autoswitch.json"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("autoswitch.json"));
+            app.manage(AutoSwitchState::new(autoswitch_config));
+
+            // Claude in Chrome for chat processes
+            let browser_config = app
+                .path()
+                .app_data_dir()
+                .map(|dir| dir.join("browser.json"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("browser.json"));
+            app.manage(BrowserState::new(browser_config));
+            commands::auto_switch::start_on_launch(app.handle().clone());
+
             // Apply window vibrancy with rounded corners on macOS
             #[cfg(target_os = "macos")]
             {
@@ -199,9 +242,27 @@ fn main() {
             read_claude_md_file,
             save_claude_md_file,
             load_session_history,
+            locate_session,
             execute_claude_code,
             continue_claude_code,
             resume_claude_code,
+            get_claude_models,
+            get_cswap_status,
+            start_remote_control,
+            stop_remote_control,
+            remote_control_status,
+            telegram_status,
+            live_session_turn_open,
+            telegram_bridge_status,
+            telegram_set_mode,
+            autoswitch_status,
+            autoswitch_set_enabled,
+            autoswitch_get_settings,
+            autoswitch_save_settings,
+            cswap_switch_to,
+            cswap_switch_best,
+            browser_control_status,
+            browser_set_enabled,
             cancel_claude_execution,
             list_running_claude_sessions,
             get_claude_session_output,
@@ -290,6 +351,19 @@ fn main() {
             get_proxy_settings,
             save_proxy_settings,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<RemoteControlState>() {
+                    commands::remote_control::stop_all_on_exit(&state);
+                }
+                if let Some(state) = app.try_state::<LiveSessionState>() {
+                    commands::telegram::stop_on_exit(&state);
+                }
+                if let Some(state) = app.try_state::<AutoSwitchState>() {
+                    commands::auto_switch::stop_on_exit(&state);
+                }
+            }
+        });
 }

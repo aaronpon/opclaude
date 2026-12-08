@@ -1294,7 +1294,7 @@ pub async fn cleanup_finished_processes(db: State<'_, AgentDb>) -> Result<Vec<i6
         // Check if the process is still running
         let is_running = if cfg!(target_os = "windows") {
             // On Windows, use tasklist to check if process exists
-            match std::process::Command::new("tasklist")
+            match crate::claude_binary::hide_console(&mut std::process::Command::new("tasklist"))
                 .args(["/FI", &format!("PID eq {}", pid)])
                 .args(["/FO", "CSV"])
                 .output()
@@ -1647,6 +1647,8 @@ fn create_command_with_env(program: &str) -> Command {
 
     // Create a new tokio Command from the program path
     let mut tokio_cmd = Command::new(program);
+    #[cfg(windows)]
+    tokio_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
     // Copy over all environment variables from the std::process::Command
     // This is a workaround since we can't directly convert between the two types

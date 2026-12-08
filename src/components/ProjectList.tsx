@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { projectNameFromPath } from "@/lib/projectPaths";
 import { motion } from "framer-motion";
 import { 
   FolderOpen,
@@ -37,8 +38,7 @@ interface ProjectListProps {
  * Extracts the project name from the full path
  */
 const getProjectName = (path: string): string => {
-  const parts = path.split('/').filter(Boolean);
-  return parts[parts.length - 1] || path;
+  return projectNameFromPath(path, path);
 };
 
 /**

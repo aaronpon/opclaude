@@ -1,6 +1,8 @@
 import { useCallback, useMemo } from 'react';
-import { useTabContext } from '@/contexts/TabContext';
-import { Tab } from '@/contexts/TabContext';
+import { Tab, isPageTab, useTabContext } from '@/contexts/TabContext';
+import type { Session } from '@/lib/api';
+import { chatSummary } from '@/lib/chatTitle';
+import { projectNameFromPath } from '@/lib/projectPaths';
 
 interface UseTabStateReturn {
   // State
@@ -13,6 +15,8 @@ interface UseTabStateReturn {
   
   // Operations
   createChatTab: (projectId?: string, title?: string, projectPath?: string) => string;
+  /** Lists a chat for an existing session in the sidebar without switching to it. */
+  addBackgroundChatTab: (session: Session) => string;
   createAgentTab: (agentRunId: string, agentName: string) => string;
   createAgentExecutionTab: (agent: any, tabId: string, projectPath?: string) => string;
   createProjectsTab: () => string | null;
@@ -74,6 +78,20 @@ export const useTabState = (): UseTabStateReturn => {
     });
   }, [addTab, chatTabCount]);
 
+  const addBackgroundChatTab = useCallback((session: Session): string => {
+    return addTab({
+      type: 'chat',
+      title: projectNameFromPath(session.project_path, 'Session'),
+      summary: chatSummary(session.first_message),
+      sessionId: session.id,
+      sessionData: session,
+      initialProjectPath: session.project_path,
+      status: 'idle',
+      hasUnsavedChanges: false,
+      icon: 'message-square'
+    }, false);
+  }, [addTab]);
+
   const createAgentTab = useCallback((agentRunId: string, agentName: string): string => {
     // Check if tab already exists
     const existingTab = tabs.find(tab => tab.agentRunId === agentRunId);
@@ -92,119 +110,59 @@ export const useTabState = (): UseTabStateReturn => {
     });
   }, [addTab, tabs, setActiveTab]);
 
-  const createProjectsTab = useCallback((): string | null => {
-    // Allow multiple projects tabs
-    return addTab({
-      type: 'projects',
-      title: 'Projects',
-      status: 'idle',
-      hasUnsavedChanges: false,
-      icon: 'folder'
-    });
-  }, [addTab]);
-
-  const createAgentsTab = useCallback((): string | null => {
-    // Check if agents tab already exists (singleton)
-    const existingTab = tabs.find(tab => tab.type === 'agents');
-    if (existingTab) {
-      setActiveTab(existingTab.id);
-      return existingTab.id;
+  // Pages (Projects, Settings, Usage and the rest) share one tab, the way the
+  // Claude app swaps its main view: opening a page replaces the page shown
+  // before it instead of adding a tab. Chats are the only tabs that pile up.
+  const openPage = useCallback((page: Omit<Tab, 'id' | 'order' | 'createdAt' | 'updatedAt' | 'status' | 'hasUnsavedChanges'>): string => {
+    const pageTab = tabs.find(tab => isPageTab(tab));
+    if (pageTab) {
+      updateTab(pageTab.id, {
+        ...page,
+        claudeFileId: page.claudeFileId,
+        status: 'idle',
+        hasUnsavedChanges: false,
+      });
+      setActiveTab(pageTab.id);
+      return pageTab.id;
     }
+    return addTab({ ...page, status: 'idle', hasUnsavedChanges: false });
+  }, [addTab, tabs, setActiveTab, updateTab]);
 
-    return addTab({
-      type: 'agents',
-      title: 'Agents',
-      status: 'idle',
-      hasUnsavedChanges: false,
-      icon: 'bot'
-    });
-  }, [addTab, tabs, setActiveTab]);
+  const createProjectsTab = useCallback(
+    (): string | null => openPage({ type: 'projects', title: 'Projects', icon: 'folder' }),
+    [openPage]
+  );
 
-  const createUsageTab = useCallback((): string | null => {
-    // Check if usage tab already exists (singleton)
-    const existingTab = tabs.find(tab => tab.type === 'usage');
-    if (existingTab) {
-      setActiveTab(existingTab.id);
-      return existingTab.id;
-    }
+  const createAgentsTab = useCallback(
+    (): string | null => openPage({ type: 'agents', title: 'Agents', icon: 'bot' }),
+    [openPage]
+  );
 
-    return addTab({
-      type: 'usage',
-      title: 'Usage',
-      status: 'idle',
-      hasUnsavedChanges: false,
-      icon: 'bar-chart'
-    });
-  }, [addTab, tabs, setActiveTab]);
+  const createUsageTab = useCallback(
+    (): string | null => openPage({ type: 'usage', title: 'Usage', icon: 'bar-chart' }),
+    [openPage]
+  );
 
-  const createMCPTab = useCallback((): string | null => {
-    // Check if MCP tab already exists (singleton)
-    const existingTab = tabs.find(tab => tab.type === 'mcp');
-    if (existingTab) {
-      setActiveTab(existingTab.id);
-      return existingTab.id;
-    }
+  const createMCPTab = useCallback(
+    (): string | null => openPage({ type: 'mcp', title: 'MCP Servers', icon: 'server' }),
+    [openPage]
+  );
 
-    return addTab({
-      type: 'mcp',
-      title: 'MCP Servers',
-      status: 'idle',
-      hasUnsavedChanges: false,
-      icon: 'server'
-    });
-  }, [addTab, tabs, setActiveTab]);
+  const createSettingsTab = useCallback(
+    (): string | null => openPage({ type: 'settings', title: 'Settings', icon: 'settings' }),
+    [openPage]
+  );
 
-  const createSettingsTab = useCallback((): string | null => {
-    // Check if settings tab already exists (singleton)
-    const existingTab = tabs.find(tab => tab.type === 'settings');
-    if (existingTab) {
-      setActiveTab(existingTab.id);
-      return existingTab.id;
-    }
+  const createClaudeMdTab = useCallback(
+    (): string | null => openPage({ type: 'claude-md', title: 'CLAUDE.md', icon: 'file-text' }),
+    [openPage]
+  );
 
-    return addTab({
-      type: 'settings',
-      title: 'Settings',
-      status: 'idle',
-      hasUnsavedChanges: false,
-      icon: 'settings'
-    });
-  }, [addTab, tabs, setActiveTab]);
-
-  const createClaudeMdTab = useCallback((): string | null => {
-    // Check if claude-md tab already exists (singleton)
-    const existingTab = tabs.find(tab => tab.type === 'claude-md');
-    if (existingTab) {
-      setActiveTab(existingTab.id);
-      return existingTab.id;
-    }
-
-    return addTab({
-      type: 'claude-md',
-      title: 'CLAUDE.md',
-      status: 'idle',
-      hasUnsavedChanges: false,
-      icon: 'file-text'
-    });
-  }, [addTab, tabs, setActiveTab]);
-
-  const createClaudeFileTab = useCallback((fileId: string, fileName: string): string => {
-    // Check if tab already exists for this file
-    const existingTab = tabs.find(tab => tab.type === 'claude-file' && tab.claudeFileId === fileId);
-    if (existingTab) {
-      setActiveTab(existingTab.id);
-      return existingTab.id;
-    }
-
-    return addTab({
-      type: 'claude-file',
-      title: fileName,
-      claudeFileId: fileId,
-      status: 'idle',
-      hasUnsavedChanges: false,
-      icon: 'file-text'
-    });
-  }, [addTab, tabs, setActiveTab]);
+  const createClaudeFileTab = useCallback(
+    (fileId: string, fileName: string): string =>
+      openPage({ type: 'claude-file', title: fileName, claudeFileId: fileId, icon: 'file-text' }),
+    [openPage]
+  );
 
   const createAgentExecutionTab = useCallback((agent: any, _tabId: string, projectPath?: string): string => {
     return addTab({
@@ -218,39 +176,15 @@ export const useTabState = (): UseTabStateReturn => {
     });
   }, [addTab]);
 
-  const createCreateAgentTab = useCallback((): string => {
-    // Check if create agent tab already exists (singleton)
-    const existingTab = tabs.find(tab => tab.type === 'create-agent');
-    if (existingTab) {
-      setActiveTab(existingTab.id);
-      return existingTab.id;
-    }
+  const createCreateAgentTab = useCallback(
+    (): string => openPage({ type: 'create-agent', title: 'Create Agent', icon: 'plus' }),
+    [openPage]
+  );
 
-    return addTab({
-      type: 'create-agent',
-      title: 'Create Agent',
-      status: 'idle',
-      hasUnsavedChanges: false,
-      icon: 'plus'
-    });
-  }, [addTab, tabs, setActiveTab]);
-
-  const createImportAgentTab = useCallback((): string => {
-    // Check if import agent tab already exists (singleton)
-    const existingTab = tabs.find(tab => tab.type === 'import-agent');
-    if (existingTab) {
-      setActiveTab(existingTab.id);
-      return existingTab.id;
-    }
-
-    return addTab({
-      type: 'import-agent',
-      title: 'Import Agent',
-      status: 'idle',
-      hasUnsavedChanges: false,
-      icon: 'import'
-    });
-  }, [addTab, tabs, setActiveTab]);
+  const createImportAgentTab = useCallback(
+    (): string => openPage({ type: 'import-agent', title: 'Import Agent', icon: 'import' }),
+    [openPage]
+  );
 
   const closeTab = useCallback(async (id: string, force: boolean = false): Promise<boolean> => {
     const tab = getTabById(id);
@@ -333,6 +267,7 @@ export const useTabState = (): UseTabStateReturn => {
     
     // Operations
     createChatTab,
+    addBackgroundChatTab,
     createAgentTab,
     createAgentExecutionTab,
     createProjectsTab,

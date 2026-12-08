@@ -1,11 +1,7 @@
 import React, { useState, useEffect } from "react";
-import { 
-  Terminal, 
-  User, 
-  Bot, 
-  AlertCircle, 
-  CheckCircle2
-} from "lucide-react";
+import { useShowThinking, useShowToolCalls } from "@/hooks/useShowThinking";
+import { AlertCircle, CheckCircle2, ChevronRight, Send } from "lucide-react";
+import { telegramMessage, TELEGRAM_REPLY_TOOL } from "@/lib/telegram";
 import { Card, CardContent } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import ReactMarkdown from "react-markdown";
@@ -41,6 +37,84 @@ import {
   WebFetchWidget
 } from "./ToolWidgets";
 
+const TOOL_LABELS: Record<string, string> = {
+  bash: "Bash",
+  read: "Read",
+  edit: "Update",
+  multiedit: "Update",
+  write: "Write",
+  grep: "Search",
+  glob: "Search",
+  ls: "List",
+  todowrite: "Update Todos",
+  todoread: "Read Todos",
+  task: "Task",
+  agent: "Agent",
+  webfetch: "Fetch",
+  websearch: "Web Search",
+  notebookedit: "Edit Notebook",
+};
+
+/** Plain text of a tool result, whose content is a string or a list of text blocks */
+function toolResultText(result: any): string {
+  const content = result?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map((c: any) => (typeof c === "string" ? c : c?.text ?? "")).join("\n");
+  }
+  return content == null ? "" : JSON.stringify(content, null, 2);
+}
+
+/** The one-line detail Claude Code shows after a tool's name */
+function toolSummary(input: any): string {
+  if (!input || typeof input !== "object") return "";
+  const value =
+    input.description ?? input.command ?? input.file_path ?? input.notebook_path ?? input.path ??
+    input.pattern ?? input.url ?? input.query ?? input.skill ?? input.prompt ?? "";
+  return String(value).replace(/\s+/g, " ").trim();
+}
+
+/**
+ * A tool call as one line (status dot, tool name, what it ran on), the way
+ * Claude Code lists them. Click to see the full widget.
+ */
+const ToolRow: React.FC<{ name: string; input: any; result?: any; children?: React.ReactNode }> = ({
+  name,
+  input,
+  result,
+  children,
+}) => {
+  const [open, setOpen] = useState(false);
+  const key = name.toLowerCase();
+  const label = TOOL_LABELS[key] ?? name.replace(/^mcp__/, "").split("__").join(" · ");
+  const summary = toolSummary(input);
+  const status = !result ? "pending" : result.is_error ? "error" : "done";
+  return (
+    <div className="text-sm">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="group flex items-center gap-2 w-full min-w-0 text-left py-0.5 text-muted-foreground hover:text-foreground"
+      >
+        <span
+          className={cn(
+            "h-2 w-2 rounded-full flex-shrink-0",
+            status === "pending" ? "bg-muted-foreground animate-pulse" : status === "error" ? "bg-destructive" : "bg-green-500"
+          )}
+        />
+        <span className="font-medium text-foreground flex-shrink-0">{label}</span>
+        {summary && <span className="truncate font-mono text-xs">{summary}</span>}
+        <ChevronRight
+          className={cn(
+            "h-3.5 w-3.5 ml-auto flex-shrink-0 transition-transform opacity-0 group-hover:opacity-100",
+            open && "rotate-90 opacity-100"
+          )}
+        />
+      </button>
+      {open && <div className="mt-1.5 ml-4">{children}</div>}
+    </div>
+  );
+};
+
 interface StreamMessageProps {
   message: ClaudeStreamMessage;
   className?: string;
@@ -55,6 +129,11 @@ const StreamMessageComponent: React.FC<StreamMessageProps> = ({ message, classNa
   // State to track tool results mapped by tool call ID
   const [toolResults, setToolResults] = useState<Map<string, any>>(new Map());
   
+  // Thinking blocks are hidden unless turned on in Settings > General
+  const [showThinking] = useShowThinking();
+  // Tool calls are hidden unless turned on in Settings > General
+  const [showToolCalls] = useShowToolCalls();
+
   // Get current theme
   const { theme } = useTheme();
   const syntaxTheme = getClaudeSyntaxTheme(theme);
@@ -84,6 +163,21 @@ const StreamMessageComponent: React.FC<StreamMessageProps> = ({ message, classNa
   };
   
   try {
+    // A message from Telegram: a bubble like a typed prompt, labelled with its sender
+    const fromTelegram = telegramMessage(message);
+    if (fromTelegram) {
+      return (
+        <div className={cn("flex justify-end", className)}>
+          <div className="max-w-[85%] rounded-2xl bg-secondary px-4 py-2.5 text-[15px] leading-relaxed">
+            <div className="flex items-center gap-1.5 pb-0.5 text-xs text-muted-foreground">
+              <Send className="h-3 w-3" /> Telegram · {fromTelegram.user}
+            </div>
+            <div className="whitespace-pre-wrap break-words">{fromTelegram.text}</div>
+          </div>
+        </div>
+      );
+    }
+
     // Skip rendering for meta messages that don't have meaningful content
     if (message.isMeta && !message.leafUuid && !message.summary) {
       return null;
@@ -113,11 +207,10 @@ const StreamMessageComponent: React.FC<StreamMessageProps> = ({ message, classNa
       let renderedSomething = false;
       
       const renderedCard = (
-        <Card className={cn("border-primary/20 bg-primary/5", className)}>
-          <CardContent className="p-4">
-            <div className="flex items-start gap-3">
-              <Bot className="h-5 w-5 text-primary mt-0.5" />
-              <div className="flex-1 space-y-2 min-w-0">
+        <div className={cn("claude-assistant", className)}>
+          <div>
+            <div>
+              <div className="space-y-2.5 min-w-0">
                 {msg.content && Array.isArray(msg.content) && msg.content.map((content: any, idx: number) => {
                   // Text content - render as markdown
                   if (content.type === "text") {
@@ -159,6 +252,7 @@ const StreamMessageComponent: React.FC<StreamMessageProps> = ({ message, classNa
                   
                   // Thinking content - render with ThinkingWidget
                   if (content.type === "thinking") {
+                    if (!showThinking) return null;
                     renderedSomething = true;
                     return (
                       <div key={idx}>
@@ -172,6 +266,21 @@ const StreamMessageComponent: React.FC<StreamMessageProps> = ({ message, classNa
                   
                   // Tool use - render custom widgets based on tool name
                   if (content.type === "tool_use") {
+                    // A reply sent to Telegram shows as text, with or without tool calls
+                    if (content.name === TELEGRAM_REPLY_TOOL && typeof content.input?.text === "string") {
+                      renderedSomething = true;
+                      return (
+                        <div key={idx} className="space-y-1">
+                          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                            <Send className="h-3 w-3" /> Sent to Telegram
+                          </div>
+                          <div className="whitespace-pre-wrap break-words border-l-2 border-primary/50 pl-3">
+                            {content.input.text}
+                          </div>
+                        </div>
+                      );
+                    }
+                    if (!showToolCalls) return null;
                     const toolName = content.name?.toLowerCase();
                     const input = content.input;
                     const toolId = content.id;
@@ -273,42 +382,44 @@ const StreamMessageComponent: React.FC<StreamMessageProps> = ({ message, classNa
                     const widget = renderToolWidget();
                     if (widget) {
                       renderedSomething = true;
-                      return <div key={idx}>{widget}</div>;
+                      return (
+                        <ToolRow key={idx} name={content.name || ""} input={input} result={toolResult}>
+                          {widget}
+                        </ToolRow>
+                      );
                     }
                     
                     // Fallback to basic tool display
                     renderedSomething = true;
                     return (
-                      <div key={idx} className="space-y-2">
-                        <div className="flex items-center gap-2">
-                          <Terminal className="h-4 w-4 text-muted-foreground" />
-                          <span className="text-sm font-medium">
-                            Using tool: <code className="font-mono">{content.name}</code>
-                          </span>
+                      <ToolRow key={idx} name={content.name || ""} input={input} result={toolResult}>
+                        <div className="space-y-1.5">
+                          {content.input && (
+                            <div className="p-2 bg-background rounded-md border">
+                              <pre className="text-xs font-mono overflow-x-auto">
+                                {JSON.stringify(content.input, null, 2)}
+                              </pre>
+                            </div>
+                          )}
+                          {toolResult && (
+                            <div className={cn("p-2 rounded-md border", toolResult.is_error ? "border-destructive/40" : "bg-background")}>
+                              <pre className="text-xs font-mono overflow-x-auto whitespace-pre-wrap max-h-80 overflow-y-auto">
+                                {toolResultText(toolResult)}
+                              </pre>
+                            </div>
+                          )}
                         </div>
-                        {content.input && (
-                          <div className="ml-6 p-2 bg-background rounded-md border">
-                            <pre className="text-xs font-mono overflow-x-auto">
-                              {JSON.stringify(content.input, null, 2)}
-                            </pre>
-                          </div>
-                        )}
-                      </div>
+                      </ToolRow>
                     );
                   }
                   
                   return null;
                 })}
                 
-                {msg.usage && (
-                  <div className="text-xs text-muted-foreground mt-2">
-                    Tokens: {msg.usage.input_tokens} in, {msg.usage.output_tokens} out
-                  </div>
-                )}
               </div>
             </div>
-          </CardContent>
-        </Card>
+          </div>
+        </div>
       );
       
       if (!renderedSomething) return null;
@@ -325,12 +436,22 @@ const StreamMessageComponent: React.FC<StreamMessageProps> = ({ message, classNa
       
       let renderedSomething = false;
       
+      // A prompt the user typed (text) shows as a bubble on the right, as in
+      // Claude Code; tool output that comes back as a user message stays inline.
+      const isTypedPrompt =
+        typeof msg.content === "string" ||
+        (Array.isArray(msg.content) && msg.content.some((c: any) => c.type === "text"));
       const renderedCard = (
-        <Card className={cn("border-muted-foreground/20 bg-muted/20", className)}>
-          <CardContent className="p-4">
-            <div className="flex items-start gap-3">
-              <User className="h-5 w-5 text-muted-foreground mt-0.5" />
-              <div className="flex-1 space-y-2 min-w-0">
+        <div className={cn(isTypedPrompt && "flex justify-end", className)}>
+          <div
+            className={cn(
+              isTypedPrompt
+                ? "max-w-[85%] rounded-2xl bg-secondary px-4 py-2.5 text-[15px] leading-relaxed"
+                : "w-full text-sm"
+            )}
+          >
+            <div>
+              <div className="space-y-2 min-w-0">
                 {/* Handle content that is a simple string (e.g. from user commands) */}
                 {(typeof msg.content === 'string' || (msg.content && !Array.isArray(msg.content))) && (
                   (() => {
@@ -628,16 +749,17 @@ const StreamMessageComponent: React.FC<StreamMessageProps> = ({ message, classNa
                 })}
               </div>
             </div>
-          </CardContent>
-        </Card>
+          </div>
+        </div>
       );
       if (!renderedSomething) return null;
       return renderedCard;
     }
 
-    // Result message - render with markdown
+    // Result message: Claude Code shows nothing at the end of a turn unless it failed
     if (message.type === "result") {
       const isError = message.is_error || message.subtype?.includes("error");
+      if (!isError) return null;
       
       return (
         <Card className={cn(

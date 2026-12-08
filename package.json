@@ -1,7 +1,7 @@
 {
-  "name": "opcode",
+  "name": "opclaude",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.1.0",
   "license": "AGPL-3.0",
   "type": "module",
   "scripts": {
@@ -16,7 +16,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "build:dmg": "tauri build --bundles dmg",
-    "check": "tsc --noEmit && cd src-tauri && cargo check"
+    "check": "tsc --noEmit && cd src-tauri && cargo check",
+    "test": "bun test src"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.9.1",

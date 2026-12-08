@@ -1,4 +1,95 @@
 import { apiCall } from './apiAdapter';
+
+/** One entry of Claude Code's model list, as its `initialize` reply gives it */
+export interface ClaudeModelOption {
+  value: string;
+  displayName: string;
+  description?: string;
+  resolvedModel?: string;
+  supportsEffort?: boolean;
+  supportedEffortLevels?: string[];
+  overflow?: boolean;
+}
+
+/** One usage window from `cswap list --json` */
+export interface CswapWindow {
+  /** null when the usage API gave no figure for the window */
+  pct: number | null;
+  resetsAt?: string;
+  countdown?: string;
+  clock?: string;
+}
+
+/** One account row from `cswap list --json` */
+export interface CswapAccount {
+  number: number;
+  email: string;
+  active: boolean;
+  usageStatus?: string;
+  usage?: { fiveHour?: CswapWindow; sevenDay?: CswapWindow };
+  plan?: { label?: string };
+  threshold?: number;
+}
+
+/** A `claude remote-control` server started from the status bar */
+/** How Telegram reaches opcode chats (see telegram_bridge.rs) */
+export type TelegramMode = "bridge" | "plugin" | "off";
+
+/** opcode's own Telegram bridge */
+export interface TelegramBridgeStatus {
+  mode: TelegramMode;
+  poll: { polling: boolean; bot?: string | null; error?: string | null };
+  binding?: { projectPath: string; sessionId: string; model: string; effort?: string | null } | null;
+  working: boolean;
+  queued: number;
+}
+
+/** The chat process opcode keeps running for Telegram's plugin mode (see telegram.rs) */
+export interface TelegramStatus {
+  running: boolean;
+  connected: boolean;
+  sessionId?: string | null;
+  projectPath?: string | null;
+  error?: string | null;
+}
+
+export interface RemoteControlInfo {
+  projectPath: string;
+  name: string;
+  startedAt: string;
+  url?: string | null;
+  lastLine?: string | null;
+  running: boolean;
+}
+
+/** What `get_cswap_status` returns */
+export interface CswapStatus {
+  list: { activeAccountNumber?: number; accounts: CswapAccount[] };
+  auto: Array<Record<string, any>>;
+}
+
+/** opcode's own `cswap auto` loop (commands/auto_switch.rs) */
+export interface AutoSwitchStatus {
+  enabled: boolean;
+  running: boolean;
+  pid: number | null;
+  startedAt: string | null;
+  /** Other `cswap auto` processes; opcode does not start its loop beside one */
+  externalPids: number[];
+  lastError: string | null;
+  /** Recent `cswap auto --json` events, newest last */
+  recent: Array<Record<string, any>>;
+}
+
+/** cswap's `autoswitch.*` settings, keys without the prefix */
+export interface AutoSwitchSettings {
+  threshold: number;
+  weeklyThreshold: number | null;
+  strategy: string;
+  cooldownSeconds?: number;
+  [key: string]: any;
+}
+
 import type { HooksConfiguration } from '@/types/hooks';
 
 /** Process type for tracking in ProcessRegistry */
@@ -208,6 +299,12 @@ export interface ModelUsage {
   output_tokens: number;
   cache_creation_tokens: number;
   cache_read_tokens: number;
+  input_cost: number;
+  output_cost: number;
+  cache_write_cost: number;
+  cache_read_cost: number;
+  /** false for a model without an Anthropic API list price: its cost is 0 */
+  priced: boolean;
   session_count: number;
 }
 
@@ -234,6 +331,13 @@ export interface UsageStats {
   total_output_tokens: number;
   total_cache_creation_tokens: number;
   total_cache_read_tokens: number;
+  /** Implied Anthropic API cost of each kind of token (usage.rs API_PRICES) */
+  total_input_cost: number;
+  total_output_cost: number;
+  total_cache_write_cost: number;
+  total_cache_read_cost: number;
+  /** Models whose tokens are counted without a cost */
+  unpriced_models: string[];
   total_sessions: number;
   by_model: ModelUsage[];
   by_date: DailyUsage[];
@@ -1011,6 +1115,13 @@ export const api = {
   },
 
   /**
+   * The project folder that holds a session's file, or null when none does
+   */
+  async locateSession(sessionId: string): Promise<{ projectId: string; projectPath: string } | null> {
+    return apiCall("locate_session", { sessionId });
+  },
+
+  /**
    * Loads the JSONL history for a specific agent session
    * Similar to loadSessionHistory but searches across all project directories
    * @param sessionId - The session ID (UUID)
@@ -1028,22 +1139,113 @@ export const api = {
   /**
    * Executes a new interactive Claude Code session with streaming output
    */
-  async executeClaudeCode(projectPath: string, prompt: string, model: string): Promise<void> {
-    return apiCall("execute_claude_code", { projectPath, prompt, model });
+  async executeClaudeCode(projectPath: string, prompt: string, model: string, effort?: string, permissionMode?: string, channel?: string): Promise<void> {
+    return apiCall("execute_claude_code", { projectPath, prompt, model, effort: effort ?? null, permissionMode: permissionMode ?? null, channel: channel ?? null });
   },
 
   /**
    * Continues an existing Claude Code conversation with streaming output
    */
-  async continueClaudeCode(projectPath: string, prompt: string, model: string): Promise<void> {
-    return apiCall("continue_claude_code", { projectPath, prompt, model });
+  async continueClaudeCode(projectPath: string, prompt: string, model: string, effort?: string, permissionMode?: string, channel?: string): Promise<void> {
+    return apiCall("continue_claude_code", { projectPath, prompt, model, effort: effort ?? null, permissionMode: permissionMode ?? null, channel: channel ?? null });
   },
 
   /**
    * Resumes an existing Claude Code session by ID with streaming output
    */
-  async resumeClaudeCode(projectPath: string, sessionId: string, prompt: string, model: string): Promise<void> {
-    return apiCall("resume_claude_code", { projectPath, sessionId, prompt, model });
+  async resumeClaudeCode(projectPath: string, sessionId: string, prompt: string, model: string, effort?: string, permissionMode?: string, channel?: string): Promise<void> {
+    return apiCall("resume_claude_code", { projectPath, sessionId, prompt, model, effort: effort ?? null, permissionMode: permissionMode ?? null, channel: channel ?? null });
+  },
+
+  /**
+   * Claude Code's own model list (what its /model picker shows), with each
+   * model's supported effort levels
+   */
+  async getClaudeModels(): Promise<ClaudeModelOption[]> {
+    return apiCall<ClaudeModelOption[]>("get_claude_models");
+  },
+
+  /**
+   * Every cswap account's usage plus what auto-switch would do now
+   */
+  async getCswapStatus(): Promise<CswapStatus> {
+    return apiCall<CswapStatus>("get_cswap_status");
+  },
+
+  async autoswitchStatus(): Promise<AutoSwitchStatus> {
+    return apiCall<AutoSwitchStatus>("autoswitch_status");
+  },
+
+  /** With takeOver, stops another running `cswap auto` and runs the loop here */
+  async autoswitchSetEnabled(enabled: boolean, takeOver = false): Promise<AutoSwitchStatus> {
+    return apiCall<AutoSwitchStatus>("autoswitch_set_enabled", { enabled, takeOver });
+  },
+
+  async autoswitchGetSettings(): Promise<AutoSwitchSettings> {
+    return apiCall<AutoSwitchSettings>("autoswitch_get_settings");
+  },
+
+  /** weeklyThreshold null: the 7-day window uses the 5-hour line */
+  async autoswitchSaveSettings(threshold: number, weeklyThreshold: number | null, strategy: string): Promise<AutoSwitchSettings> {
+    return apiCall<AutoSwitchSettings>("autoswitch_save_settings", { threshold, weeklyThreshold, strategy });
+  },
+
+  /** `cswap switch --strategy best`: `switched` false when no account is better */
+  async cswapSwitchBest(): Promise<Record<string, any>> {
+    return apiCall<Record<string, any>>("cswap_switch_best");
+  },
+
+  /** `cswap switch N` */
+  async cswapSwitchTo(account: number): Promise<Record<string, any>> {
+    return apiCall<Record<string, any>>("cswap_switch_to", { account });
+  },
+
+  /** Remote Control servers opcode started, and whether each still runs */
+  /** Plugin mode: whether a chat is connected to Telegram */
+  async telegramStatus(): Promise<TelegramStatus> {
+    return apiCall<TelegramStatus>("telegram_status");
+  },
+
+  /**
+   * Whether the chat process kept running for this session is in a turn;
+   * null when no such process runs
+   */
+  async liveSessionTurnOpen(sessionId: string): Promise<boolean | null> {
+    return apiCall<boolean | null>("live_session_turn_open", { sessionId });
+  },
+
+  /** The bridge's mode, connection and connected chat */
+  async telegramBridgeStatus(): Promise<TelegramBridgeStatus> {
+    return apiCall<TelegramBridgeStatus>("telegram_bridge_status");
+  },
+
+  /** Changes how Telegram reaches opcode chats */
+  async telegramSetMode(mode: TelegramMode): Promise<void> {
+    return apiCall("telegram_set_mode", { mode });
+  },
+
+  /** Whether chats start with Claude in Chrome (`--chrome`) */
+  async browserControlStatus(): Promise<boolean> {
+    return apiCall<boolean>("browser_control_status");
+  },
+
+  /** Turns Claude in Chrome on or off for chats */
+  async browserSetEnabled(enabled: boolean): Promise<boolean> {
+    return apiCall<boolean>("browser_set_enabled", { enabled });
+  },
+
+  async remoteControlStatus(): Promise<RemoteControlInfo[]> {
+    return apiCall<RemoteControlInfo[]>("remote_control_status");
+  },
+
+  /** Starts `claude remote-control` for a project */
+  async startRemoteControl(projectPath: string): Promise<RemoteControlInfo[]> {
+    return apiCall<RemoteControlInfo[]>("start_remote_control", { projectPath });
+  },
+
+  /** Stops Remote Control for a project */
+  async stopRemoteControl(projectPath: string): Promise<RemoteControlInfo[]> {
+    return apiCall<RemoteControlInfo[]>("stop_remote_control", { projectPath });
   },
 
   /**

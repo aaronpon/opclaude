@@ -1,7 +1,14 @@
 pub mod agents;
+pub mod auto_switch;
+pub mod browser;
 pub mod claude;
+pub mod cswap;
 pub mod mcp;
 pub mod proxy;
+pub mod remote_control;
 pub mod slash_commands;
 pub mod storage;
+pub mod telegram;
+pub mod telegram_bridge;
+pub mod telegram_bridge_core;
 pub mod usage;

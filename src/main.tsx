@@ -8,6 +8,11 @@ import { PostHogProvider } from "posthog-js/react";
 import "./assets/shimmer.css";
 import "./styles.css";
 import AppIcon from "./assets/nfo/asterisk-logo.png";
+import { open as openInBrowser } from "@tauri-apps/plugin-shell";
+import { installExternalLinkHandler } from "./lib/externalLinks";
+
+// Links open in the default browser, never in opcode's own window
+installExternalLinkHandler(openInBrowser);
 
 // Initialize analytics before rendering
 analytics.initialize();

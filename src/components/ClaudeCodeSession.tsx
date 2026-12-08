@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { 
   Copy,
@@ -6,8 +6,8 @@ import {
   GitBranch,
   ChevronUp,
   X,
-  Hash,
-  Wrench
+  Wrench,
+  SquareTerminal
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,6 +15,11 @@ import { Label } from "@/components/ui/label";
 import { Popover } from "@/components/ui/popover";
 import { api, type Session } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { CHAT_COLUMN } from "@/lib/chatLayout";
+import { WorkingIndicator } from "@/components/WorkingIndicator";
+import { AutoContinueNotice } from "@/components/AutoContinueNotice";
+import { useAutoContinueChat } from "@/hooks/useAutoContinueChat";
+import { isClearCommand } from "@/lib/chatCommands";
 import { listen, type UnlistenFn } from "@/lib/tauriEvents";
 import { StreamMessage } from "./StreamMessage";
 import { FloatingPromptInput, type FloatingPromptInputRef } from "./FloatingPromptInput";
@@ -30,6 +35,28 @@ import type { ClaudeStreamMessage } from "./AgentExecution";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useTrackEvent, useComponentMetrics, useWorkflowTracking } from "@/hooks";
 import { SessionPersistenceService } from "@/services/sessionPersistence";
+import { telegramMessage } from "@/lib/telegram";
+import { messageIsShown } from "@/lib/chatVisibility";
+import { backgroundTasks, currentActivity, workingLabel } from "@/lib/liveActivity";
+import { useShowThinking, useShowToolCalls } from "@/hooks/useShowThinking";
+import { modelDisplayName } from "@/lib/modelName";
+import { ProjectFolderPicker } from "./ProjectFolderPicker";
+
+const EFFORT_LABELS: Record<string, string> = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
+
+/**
+ * "Opus · High" for a queued prompt, leaving out the model and effort when
+ * they are Claude Code's defaults; empty when both are.
+ */
+function queuedPromptLabel(q: { model: string; effort?: string }): string {
+  const parts: string[] = [];
+  if (q.model && q.model !== "default") {
+    const name = modelDisplayName(q.model);
+    parts.push(name === q.model ? name.charAt(0).toUpperCase() + name.slice(1) : name);
+  }
+  if (q.effort && q.effort !== "auto") parts.push(EFFORT_LABELS[q.effort] ?? q.effort);
+  return parts.join(" · ");
+}
 
 interface ClaudeCodeSessionProps {
   /**
@@ -57,9 +84,28 @@ interface ClaudeCodeSessionProps {
    */
   onStreamingChange?: (isStreaming: boolean, sessionId: string | null) => void;
   /**
+   * Called with the background tasks (shells, terminals, agents) this chat's
+   * Claude Code reports as running, whenever that list changes
+   */
+  onBackgroundTasksChange?: (tasks: string[]) => void;
+  /**
    * Callback when project path changes
    */
   onProjectPathChange?: (path: string) => void;
+  /**
+   * Called with each prompt the user sends from this view
+   */
+  onPromptSent?: (prompt: string) => void;
+  /**
+   * Called for /clear: the parent replaces this chat with a new, empty one
+   * in the same project
+   */
+  onClear?: () => void;
+  /**
+   * Whether the chat's tab is the one shown; it scrolls to the last message
+   * each time it is shown
+   */
+  isActive?: boolean;
 }
 
 /**
@@ -73,9 +119,13 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
   initialProjectPath = "",
   className,
   onStreamingChange,
+  onBackgroundTasksChange,
   onProjectPathChange,
+  onPromptSent,
+  onClear,
+  isActive = true,
 }) => {
-  const [projectPath] = useState(initialProjectPath || session?.project_path || "");
+  const [projectPath, setProjectPath] = useState(initialProjectPath || session?.project_path || "");
   const [messages, setMessages] = useState<ClaudeStreamMessage[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -94,7 +144,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
   const [forkSessionName, setForkSessionName] = useState("");
   
   // Queued prompts state
-  const [queuedPrompts, setQueuedPrompts] = useState<Array<{ id: string; prompt: string; model: "sonnet" | "opus" }>>([]);
+  const [queuedPrompts, setQueuedPrompts] = useState<Array<{ id: string; prompt: string; model: string; effort?: string; permissionMode?: string }>>([]);
   
   // New state for preview feature
   const [showPreview, setShowPreview] = useState(false);
@@ -110,7 +160,9 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
   const unlistenRefs = useRef<UnlistenFn[]>([]);
   const hasActiveSessionRef = useRef(false);
   const floatingPromptRef = useRef<FloatingPromptInputRef>(null);
-  const queuedPromptsRef = useRef<Array<{ id: string; prompt: string; model: "sonnet" | "opus" }>>([]);
+  const queuedPromptsRef = useRef<Array<{ id: string; prompt: string; model: string; effort?: string; permissionMode?: string }>>([]);
+  const lastSendArgsRef = useRef<{ model: string; effort?: string; permissionMode?: string } | null>(null);
+  const handleSendPromptRef = useRef<(prompt: string, model: string, effort?: string, permissionMode?: string) => Promise<void>>(async () => {});
   const isMountedRef = useRef(true);
   const isListeningRef = useRef(false);
   const sessionStartTime = useRef<number>(Date.now());
@@ -166,9 +218,28 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     return null;
   }, [session, extractedSessionInfo, projectPath]);
 
+  const [showThinking] = useShowThinking();
+  const [showToolCalls] = useShowToolCalls();
+
   // Filter out messages that shouldn't be displayed
+  // The model the chat runs on: its latest `system:init`, or for history
+  // loaded from disk (which has no init) the model of its last reply
+  const sessionModel = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m: any = messages[i];
+      if (m?.type === "system" && m.subtype === "init" && typeof m.model === "string") return m.model as string;
+      if (m?.type === "assistant" && typeof m.message?.model === "string" && m.message.model.startsWith("claude-")) {
+        return m.message.model as string;
+      }
+    }
+    return undefined;
+  }, [messages]);
+
   const displayableMessages = useMemo(() => {
     return messages.filter((message, index) => {
+      if (telegramMessage(message)) return true;
+      if (!messageIsShown(message, { showThinking, showToolCalls })) return false;
+
       // Skip meta messages that don't have meaningful content
       if (message.isMeta && !message.leafUuid && !message.summary) {
         return false;
@@ -201,14 +272,9 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
                       c.type === 'tool_use' && c.id === content.tool_use_id
                     );
                     if (toolUse) {
-                      const toolName = toolUse.name?.toLowerCase();
-                      const toolsWithWidgets = [
-                        'task', 'edit', 'multiedit', 'todowrite', 'ls', 'read', 
-                        'glob', 'bash', 'write', 'grep'
-                      ];
-                      if (toolsWithWidgets.includes(toolName) || toolUse.name?.startsWith('mcp__')) {
-                        willBeSkipped = true;
-                      }
+                      // Every tool call shows as one row that holds its result,
+                      // so the result is not repeated as a message of its own.
+                      willBeSkipped = true;
                       break;
                     }
                   }
@@ -227,13 +293,23 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
       }
       return true;
     });
-  }, [messages]);
+  }, [messages, showThinking, showToolCalls]);
+
+  // One line each for what the turn is doing and what runs in the background
+  const runningTasks = useMemo(() => backgroundTasks(messages), [messages]);
+  const activity = useMemo(
+    () => (isLoading ? workingLabel(currentActivity(messages), runningTasks) : null),
+    [messages, isLoading, runningTasks]
+  );
 
   const rowVirtualizer = useVirtualizer({
     count: displayableMessages.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => 150, // Estimate, will be dynamically measured
     overscan: 5,
+    // Rows are positioned absolutely, so space above the first message has
+    // to come from the virtualizer rather than from the list's padding
+    paddingStart: 32,
   });
 
   // Debug logging
@@ -272,27 +348,52 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     onStreamingChange?.(isLoading, claudeSessionId);
   }, [isLoading, claudeSessionId, onStreamingChange]);
 
-  // Auto-scroll to bottom when new messages arrive
+  // Report background tasks, so the sidebar can show a chat that is idle but
+  // still has a shell or terminal running
+  const runningTasksKey = runningTasks.join("\n");
   useEffect(() => {
-    if (displayableMessages.length > 0) {
-      // Use a more precise scrolling method to ensure content is fully visible
-      setTimeout(() => {
-        const scrollElement = parentRef.current;
-        if (scrollElement) {
-          // First, scroll using virtualizer to get close to the bottom
-          rowVirtualizer.scrollToIndex(displayableMessages.length - 1, { align: 'end', behavior: 'auto' });
+    onBackgroundTasksChange?.(runningTasks);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runningTasksKey, onBackgroundTasksChange]);
 
-          // Then use direct scroll to ensure we reach the absolute bottom
-          requestAnimationFrame(() => {
-            scrollElement.scrollTo({
-              top: scrollElement.scrollHeight,
-              behavior: 'smooth'
-            });
-          });
-        }
-      }, 50);
-    }
-  }, [displayableMessages.length, rowVirtualizer]);
+  // Scrolls to the last message. Rows are measured only once they are drawn,
+  // so the list's height grows as the rows near the bottom render: keep
+  // going to the bottom until the height has held still for a few frames.
+  // A newer call takes over from one still running.
+  const scrollRunRef = useRef(0);
+  const scrollToBottom = () => {
+    const run = ++scrollRunRef.current;
+    let lastHeight = -1;
+    let stillFrames = 0;
+    let frames = 0;
+    const step = () => {
+      const el = parentRef.current;
+      if (run !== scrollRunRef.current || !el) return;
+      el.scrollTop = el.scrollHeight;
+      if (el.scrollHeight === lastHeight) {
+        stillFrames++;
+      } else {
+        stillFrames = 0;
+        lastHeight = el.scrollHeight;
+      }
+      if (stillFrames < 3 && ++frames < 60) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  };
+
+  // Go to the bottom when messages arrive (or history loads)...
+  useEffect(() => {
+    if (displayableMessages.length > 0) scrollToBottom();
+  }, [displayableMessages.length]);
+
+  // ...and each time the chat's tab is shown: once before the first paint,
+  // so the chat does not appear at its old position, then until it settles
+  useLayoutEffect(() => {
+    if (!isActive) return;
+    const el = parentRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    scrollToBottom();
+  }, [isActive]);
 
   // Calculate total tokens from messages
   useEffect(() => {
@@ -315,14 +416,25 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
       setIsLoading(true);
       setError(null);
       
-      const history = await api.loadSessionHistory(session.id, session.project_id);
-      
+      // The session's file decides its project. A chat can carry the wrong
+      // one (a saved record or tab from another chat), and resuming from the
+      // wrong folder runs Claude Code there, so the folder is corrected here.
+      const located = await api.locateSession(session.id).catch(() => null);
+      const projectId = located?.projectId ?? session.project_id;
+      const sessionPath = located?.projectPath || session.project_path;
+      if (located && sessionPath && sessionPath !== projectPath) {
+        setProjectPath(sessionPath);
+        onProjectPathChange?.(sessionPath);
+      }
+
+      const history = await api.loadSessionHistory(session.id, projectId);
+
       // Save session data for restoration
       if (history && history.length > 0) {
         SessionPersistenceService.saveSession(
           session.id,
-          session.project_id,
-          session.project_path,
+          projectId,
+          sessionPath,
           history.length
         );
       }
@@ -338,23 +450,9 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
       
       // After loading history, we're continuing a conversation
       setIsFirstPrompt(false);
-      
-      // Scroll to bottom after loading history
-      setTimeout(() => {
-        if (loadedMessages.length > 0) {
-          const scrollElement = parentRef.current;
-          if (scrollElement) {
-            // Use the same improved scrolling method
-            rowVirtualizer.scrollToIndex(loadedMessages.length - 1, { align: 'end', behavior: 'auto' });
-            requestAnimationFrame(() => {
-              scrollElement.scrollTo({
-                top: scrollElement.scrollHeight,
-                behavior: 'auto'
-              });
-            });
-          }
-        }
-      }, 100);
+      // A reload can leave the message count unchanged, so the effect on
+      // the count would not scroll
+      scrollToBottom();
     } catch (err) {
       console.error("Failed to load session history:", err);
       setError("Failed to load session history");
@@ -384,8 +482,10 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
           // Don't add buffered messages here - they've already been loaded by loadSessionHistory
           // Just set up listeners for new messages
           
-          // Set up listeners for the active session
-          reconnectToSession(session.id);
+          // Set up listeners for the active session. A process kept running
+          // for Telegram may be idle, waiting for the next prompt.
+          const turnOpen = await api.liveSessionTurnOpen(session.id).catch(() => null);
+          reconnectToSession(session.id, turnOpen !== false);
         }
       } catch (err) {
         console.error('Failed to check for active sessions:', err);
@@ -393,7 +493,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     }
   };
 
-  const reconnectToSession = async (sessionId: string) => {
+  const reconnectToSession = async (sessionId: string, busy = true) => {
     console.log('[ClaudeCodeSession] Reconnecting to session:', sessionId);
     
     // Prevent duplicate listeners
@@ -439,6 +539,8 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
 
     const completeUnlisten = await listen(`claude-complete:${sessionId}`, async (event: any) => {
       console.log('[ClaudeCodeSession] Received claude-complete on reconnect:', event.payload);
+      // The next prompt sets up its own listeners
+      isListeningRef.current = false;
       if (isMountedRef.current) {
         setIsLoading(false);
         hasActiveSessionRef.current = false;
@@ -446,9 +548,12 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     });
 
     unlistenRefs.current = [outputUnlisten, errorUnlisten, completeUnlisten];
-    
-    // Mark as loading to show the session is active
-    if (isMountedRef.current) {
+
+    // Show the session as working only while a turn runs. An idle process
+    // keeps these listeners (a Telegram turn still shows up) but must not
+    // block the next prompt, which sets up its own.
+    isListeningRef.current = busy;
+    if (isMountedRef.current && busy) {
       setIsLoading(true);
       hasActiveSessionRef.current = true;
     }
@@ -456,20 +561,33 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
 
   // Project path selection handled by parent tab controls
 
-  const handleSendPrompt = async (prompt: string, model: "sonnet" | "opus") => {
+  const handleSendPrompt = async (prompt: string, model: string, effort?: string, permissionMode?: string) => {
+    lastSendArgsRef.current = { model, effort, permissionMode };
     console.log('[ClaudeCodeSession] handleSendPrompt called with:', { prompt, model, projectPath, claudeSessionId, effectiveSession });
     
     if (!projectPath) {
-      setError("Please select a project directory first");
+      setError("Choose a folder for this chat first, with the folder button under the prompt box.");
       return;
     }
+
+    // /clear starts the chat over, as in Claude Code: a running reply is
+    // stopped and the next prompt begins a new session
+    if (isClearCommand(prompt) && onClear) {
+      if (isLoading) await handleCancelExecution();
+      onClear();
+      return;
+    }
+
+    onPromptSent?.(prompt);
 
     // If already loading, queue the prompt
     if (isLoading) {
       const newPrompt = {
         id: `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
         prompt,
-        model
+        model,
+        effort,
+        permissionMode
       };
       setQueuedPrompts(prev => [...prev, newPrompt]);
       return;
@@ -500,8 +618,9 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
         // Claude Code may emit a *new* session_id even when we pass --resume. If
         // we listen only on the old session-scoped channel we will miss the
         // stream until the user navigates away & back. To avoid this we:
-        //   • Always start with GENERIC listeners (no suffix) so we catch the
-        //     very first "system:init" message regardless of the session id.
+        //   • Always start with listeners on this prompt's own channel so we
+        //     catch the very first "system:init" message regardless of the
+        //     session id.
         //   • Once that init message provides the *actual* session_id, we
         //     dynamically switch to session-scoped listeners and stop the
         //     generic ones to prevent duplicate handling.
@@ -511,8 +630,13 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
 
         let currentSessionId: string | null = claudeSessionId || effectiveSession?.id || null;
 
+        // This prompt's own channel: the backend emits the process's output
+        // there as well as on the session's channel, so while several chats
+        // run at once this chat never takes another chat's output as its own.
+        const runChannel = `run-${crypto.randomUUID()}`;
+
         // The backend emits every line twice: first on the session-scoped
-        // channel, then on the generic one. While switching from generic to
+        // channel, then on this prompt's own one (`runChannel`). While switching from generic to
         // scoped listeners both can be active for a moment, so once a scoped
         // listener has received an event on a channel, the generic listener
         // for that channel ignores what follows (one flag per channel, so a
@@ -546,7 +670,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
         };
 
         // Generic listeners (catch-all)
-        const genericOutputUnlisten = await listen('claude-output', async (event: any) => {
+        const genericOutputUnlisten = await listen(`claude-output:${runChannel}`, async (event: any) => {
           if (scopedChannelActive.output) return;
           handleStreamMessage(event.payload);
 
@@ -771,20 +895,23 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
             const [nextPrompt, ...remainingPrompts] = queuedPromptsRef.current;
             setQueuedPrompts(remainingPrompts);
             
-            // Small delay to ensure UI updates
+            // Sent once React has re-rendered with the finished turn, through
+            // the latest handleSendPrompt: this closure dates from when the
+            // previous prompt was sent, so its own copy would still see the
+            // chat as new and start a fresh session instead of resuming it.
             setTimeout(() => {
-              handleSendPrompt(nextPrompt.prompt, nextPrompt.model);
+              handleSendPromptRef.current(nextPrompt.prompt, nextPrompt.model, nextPrompt.effort, nextPrompt.permissionMode);
             }, 100);
           }
         };
 
-        const genericErrorUnlisten = await listen('claude-error', (evt: any) => {
+        const genericErrorUnlisten = await listen(`claude-error:${runChannel}`, (evt: any) => {
           if (scopedChannelActive.error) return;
           console.error('Claude error:', evt.payload);
           setError(evt.payload);
         });
 
-        const genericCompleteUnlisten = await listen('claude-complete', (evt: any) => {
+        const genericCompleteUnlisten = await listen(`claude-complete:${runChannel}`, (evt: any) => {
           if (scopedChannelActive.complete) return;
           console.log('[ClaudeCodeSession] Received claude-complete (generic):', evt.payload);
           processComplete(evt.payload);
@@ -856,13 +983,13 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
           console.log('[ClaudeCodeSession] Resuming session:', effectiveSession.id);
           trackEvent.sessionResumed(effectiveSession.id);
           trackEvent.modelSelected(model);
-          await api.resumeClaudeCode(projectPath, effectiveSession.id, prompt, model);
+          await api.resumeClaudeCode(projectPath, effectiveSession.id, prompt, model, effort, permissionMode, runChannel);
         } else {
           console.log('[ClaudeCodeSession] Starting new session');
           setIsFirstPrompt(false);
           trackEvent.sessionCreated(model, 'prompt_input');
           trackEvent.modelSelected(model);
-          await api.executeClaudeCode(projectPath, prompt, model);
+          await api.executeClaudeCode(projectPath, prompt, model, effort, permissionMode, runChannel);
         }
       }
     } catch (err) {
@@ -875,6 +1002,18 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
       hasActiveSessionRef.current = false;
     }
   };
+  handleSendPromptRef.current = handleSendPrompt;
+
+  // After a usage limit, "continue" goes out with the chat's last model,
+  // effort and permission mode (the prompt box's saved choice if it has
+  // sent nothing yet, as for a Telegram turn)
+  const autoContinue = useAutoContinueChat(messages, isLoading, (prompt) => {
+    const last = lastSendArgsRef.current;
+    const model = last?.model || localStorage.getItem("opcode.model") || sessionModel || "";
+    const effort = last ? last.effort : localStorage.getItem("opcode.effort") ?? undefined;
+    const permissionMode = last ? last.permissionMode : localStorage.getItem("opcode.permissionMode") ?? undefined;
+    void handleSendPromptRef.current(prompt, model, effort, permissionMode);
+  });
 
   const handleCopyAsJsonl = async () => {
     const jsonl = rawJsonlOutput.join('\n');
@@ -1124,13 +1263,17 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     }
   };
 
-  // Handle URL detection from terminal output
-  const handleLinkDetected = (url: string) => {
-    if (!showPreview && !showPreviewPrompt) {
+  // Handle URL detection from terminal output. The handler keeps one
+  // identity so the memoised message rows do not re-render with every
+  // render of the chat (each tab switch re-renders every open chat).
+  const previewOpenRef = useRef(false);
+  previewOpenRef.current = showPreview || showPreviewPrompt;
+  const handleLinkDetected = useCallback((url: string) => {
+    if (!previewOpenRef.current) {
       setPreviewUrl(url);
       setShowPreviewPrompt(true);
     }
-  };
+  }, []);
 
   const handleClosePreview = () => {
     setShowPreview(false);
@@ -1207,31 +1350,31 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
   const messagesList = (
     <div
       ref={parentRef}
-      className="flex-1 overflow-y-auto relative pb-20"
+      className={cn("flex-1 overflow-y-auto relative", queuedPrompts.length === 0 ? "pb-44" : queuedPromptsCollapsed ? "pb-56" : "pb-96")}
       style={{
         contain: 'strict',
       }}
     >
       <div
-        className="relative w-full max-w-6xl mx-auto px-4 pt-8 pb-4"
+        className={cn("relative mx-auto px-4 pb-4", CHAT_COLUMN)}
         style={{
           height: `${Math.max(rowVirtualizer.getTotalSize(), 100)}px`,
           minHeight: '100px',
         }}
       >
-        <AnimatePresence>
-          {rowVirtualizer.getVirtualItems().map((virtualItem) => {
+        {/* Rows are not animated: the list mounts and drops rows as it
+            scrolls (switching to a chat scrolls it to the bottom), and a
+            fade in and out left old and new text overlapping on screen. */}
+        {rowVirtualizer.getVirtualItems().map((virtualItem) => {
             const message = displayableMessages[virtualItem.index];
             return (
-              <motion.div
+              <div
                 key={virtualItem.key}
                 data-index={virtualItem.index}
-                ref={(el) => el && rowVirtualizer.measureElement(el)}
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -8 }}
-                transition={{ duration: 0.3 }}
-                className="absolute inset-x-4 pb-4"
+                ref={rowVirtualizer.measureElement}
+                // Rows whose message renders nothing (snapshots, hidden thinking,
+                // tool results shown in their tool's widget) take no space.
+                className="absolute inset-x-4 [&:has(>*)]:pb-4"
                 style={{
                   top: virtualItem.start,
                 }}
@@ -1241,22 +1384,44 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
                   streamMessages={messages}
                   onLinkDetected={handleLinkDetected}
                 />
-              </motion.div>
+              </div>
             );
           })}
-        </AnimatePresence>
       </div>
 
-      {/* Loading indicator under the latest message */}
-      {isLoading && (
-        <motion.div
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.15 }}
-          className="flex items-center justify-center py-4 mb-20"
-        >
-          <div className="rotating-symbol text-primary" />
-        </motion.div>
+      {/* Loading indicator under the latest message: what the turn is doing now */}
+      {isLoading && messages.length > 0 && (
+        <div className={cn("mx-auto px-4 -mt-1 mb-1", CHAT_COLUMN)}>
+          <WorkingIndicator label={activity ? `${activity}…` : undefined} hint="esc to interrupt" />
+        </div>
+      )}
+
+      {/* Background tasks this chat's Claude Code is running, on one line */}
+      {runningTasks.length > 0 && (
+        <div className={cn("mx-auto px-4 mb-4", CHAT_COLUMN)}>
+          <div
+            className="flex items-center gap-2 h-6 text-xs text-muted-foreground select-none truncate"
+            title={runningTasks.join(" · ")}
+          >
+            <SquareTerminal className="h-3.5 w-3.5 shrink-0 text-green-500 animate-pulse" aria-hidden />
+            <span className="truncate">
+              {runningTasks.length === 1 ? "Running in background: " : `${runningTasks.length} running in background: `}
+              {runningTasks.join(" · ")}
+            </span>
+          </div>
+        </div>
+      )}
+      {isLoading && messages.length > 0 && runningTasks.length === 0 && <div className="mb-3" />}
+
+      {/* A usage limit stopped the turn: when it continues by itself */}
+      {autoContinue.pending && !isLoading && (
+        <div className={cn("mx-auto px-4 mb-4", CHAT_COLUMN)}>
+          <AutoContinueNotice
+            pending={autoContinue.pending}
+            onContinueNow={autoContinue.continueNow}
+            onCancel={autoContinue.cancel}
+          />
+        </div>
       )}
 
       {/* Error indicator */}
@@ -1265,7 +1430,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
           initial={{ opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.15 }}
-          className="rounded-lg border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive mb-20 w-full max-w-6xl mx-auto"
+          className="rounded-lg border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive mb-20 w-full max-w-3xl mx-auto"
         >
           {error}
         </motion.div>
@@ -1335,18 +1500,13 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
             />
           ) : (
             // Original layout when no preview
-            <div className="h-full flex flex-col max-w-6xl mx-auto px-6">
+            <div className="h-full flex flex-col">
               {projectPathInput}
               {messagesList}
               
               {isLoading && messages.length === 0 && (
                 <div className="flex items-center justify-center h-full">
-                  <div className="flex items-center gap-3">
-                    <div className="rotating-symbol text-primary" />
-                    <span className="text-sm text-muted-foreground">
-                      {session ? "Loading session history..." : "Initializing Claude Code..."}
-                    </span>
-                  </div>
+                  <WorkingIndicator label={session ? "Loading session history…" : "Starting Claude Code…"} />
                 </div>
               )}
             </div>
@@ -1355,164 +1515,101 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
 
         {/* Floating Prompt Input - Always visible */}
         <ErrorBoundary>
-          {/* Queued Prompts Display */}
-          <AnimatePresence>
-            {queuedPrompts.length > 0 && (
-              <motion.div
-                initial={{ opacity: 0, y: 20 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: 20 }}
-                className="fixed bottom-24 left-1/2 -translate-x-1/2 z-30 w-full max-w-3xl px-4"
-              >
-                <div className="bg-background/95 backdrop-blur-md border rounded-lg shadow-lg p-3 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="text-xs font-medium text-muted-foreground mb-1">
-                      Queued Prompts ({queuedPrompts.length})
-                    </div>
-                    <TooltipSimple content={queuedPromptsCollapsed ? "Expand queue" : "Collapse queue"} side="top">
-                      <motion.div
-                        whileTap={{ scale: 0.97 }}
-                        transition={{ duration: 0.15 }}
-                      >
-                        <Button variant="ghost" size="icon" onClick={() => setQueuedPromptsCollapsed(prev => !prev)}>
-                          {queuedPromptsCollapsed ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-                        </Button>
-                      </motion.div>
-                    </TooltipSimple>
-                  </div>
-                  {!queuedPromptsCollapsed && queuedPrompts.map((queuedPrompt, index) => (
-                    <motion.div
-                      key={queuedPrompt.id}
-                      initial={{ opacity: 0, y: 4 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: -4 }}
-                      transition={{ duration: 0.15, delay: index * 0.02 }}
-                      className="flex items-start gap-2 bg-muted/50 rounded-md p-2"
-                    >
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 mb-1">
-                          <span className="text-xs font-medium text-muted-foreground">#{index + 1}</span>
-                          <span className="text-xs px-1.5 py-0.5 bg-primary/10 text-primary rounded">
-                            {queuedPrompt.model === "opus" ? "Opus" : "Sonnet"}
-                          </span>
-                        </div>
-                        <p className="text-sm line-clamp-2 break-words">{queuedPrompt.prompt}</p>
-                      </div>
-                      <motion.div
-                        whileTap={{ scale: 0.97 }}
-                        transition={{ duration: 0.15 }}
-                      >
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-6 w-6 flex-shrink-0"
-                          onClick={() => setQueuedPrompts(prev => prev.filter(p => p.id !== queuedPrompt.id))}
-                        >
-                          <X className="h-3 w-3" />
-                        </Button>
-                      </motion.div>
-                    </motion.div>
-                  ))}
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
-
-          {/* Navigation Arrows - positioned above prompt bar with spacing */}
-          {displayableMessages.length > 5 && (
-            <motion.div
-              initial={{ opacity: 0, scale: 0.8 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.8 }}
-              transition={{ delay: 0.5 }}
-              className="fixed bottom-32 right-6 z-50"
-            >
-              <div className="flex items-center bg-background/95 backdrop-blur-md border rounded-full shadow-lg overflow-hidden">
-                <TooltipSimple content="Scroll to top" side="top">
-                  <motion.div
-                    whileTap={{ scale: 0.97 }}
-                    transition={{ duration: 0.15 }}
-                  >
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => {
-                      // Use virtualizer to scroll to the first item
-                      if (displayableMessages.length > 0) {
-                        // Scroll to top of the container
-                        parentRef.current?.scrollTo({
-                          top: 0,
-                          behavior: 'smooth'
-                        });
-                        
-                        // After smooth scroll completes, trigger a small scroll to ensure rendering
-                        setTimeout(() => {
-                          if (parentRef.current) {
-                            // Scroll down 1px then back to 0 to trigger virtualizer update
-                            parentRef.current.scrollTop = 1;
-                            requestAnimationFrame(() => {
-                              if (parentRef.current) {
-                                parentRef.current.scrollTop = 0;
-                              }
-                            });
-                          }
-                        }, 500); // Wait for smooth scroll to complete
-                      }
-                    }}
-                      className="px-3 py-2 hover:bg-accent rounded-none"
-                    >
-                      <ChevronUp className="h-4 w-4" />
-                    </Button>
-                  </motion.div>
-                </TooltipSimple>
-                <div className="w-px h-4 bg-border" />
-                <TooltipSimple content="Scroll to bottom" side="top">
-                  <motion.div
-                    whileTap={{ scale: 0.97 }}
-                    transition={{ duration: 0.15 }}
-                  >
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => {
-                        // Use the improved scrolling method for manual scroll to bottom
-                        if (displayableMessages.length > 0) {
-                          const scrollElement = parentRef.current;
-                          if (scrollElement) {
-                            // First, scroll using virtualizer to get close to the bottom
-                            rowVirtualizer.scrollToIndex(displayableMessages.length - 1, { align: 'end', behavior: 'auto' });
-
-                            // Then use direct scroll to ensure we reach the absolute bottom
-                            requestAnimationFrame(() => {
-                              scrollElement.scrollTo({
-                                top: scrollElement.scrollHeight,
-                                behavior: 'smooth'
-                              });
-                            });
-                          }
-                        }
-                      }}
-                      className="px-3 py-2 hover:bg-accent rounded-none"
-                    >
-                      <ChevronDown className="h-4 w-4" />
-                    </Button>
-                  </motion.div>
-                </TooltipSimple>
-              </div>
-            </motion.div>
-          )}
-
           <div className={cn(
             "fixed bottom-0 left-0 right-0 transition-all duration-300 z-50",
             showTimeline && "sm:right-96"
           )}>
             <FloatingPromptInput
+              sessionModel={sessionModel}
               ref={floatingPromptRef}
               onSend={handleSendPrompt}
               onCancel={handleCancelExecution}
               isLoading={isLoading}
               disabled={!projectPath}
               projectPath={projectPath}
+              aboveInput={
+                <AnimatePresence initial={false}>
+                  {queuedPrompts.length > 0 && (
+                    <motion.div
+                      initial={{ opacity: 0, height: 0 }}
+                      animate={{ opacity: 1, height: "auto" }}
+                      exit={{ opacity: 0, height: 0 }}
+                      transition={{ duration: 0.15 }}
+                      className="overflow-hidden"
+                    >
+                      {/* Queued prompts: a centered stack of one-line pills above the box */}
+                      <div className="flex flex-col items-center gap-1 pt-2 pb-2">
+                        <button
+                          type="button"
+                          onClick={() => setQueuedPromptsCollapsed(prev => !prev)}
+                          className="flex items-center gap-1 rounded-full px-2 h-5 text-xs text-muted-foreground hover:text-foreground"
+                          aria-expanded={!queuedPromptsCollapsed}
+                        >
+                          <span>
+                            {queuedPrompts.length} queued · sent when the reply finishes
+                          </span>
+                          {queuedPromptsCollapsed ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                        </button>
+                        {!queuedPromptsCollapsed && (
+                          <div className="flex w-full max-h-32 flex-col items-center gap-1 overflow-y-auto scrollbar-thin">
+                            <AnimatePresence initial={false}>
+                              {queuedPrompts.map((queuedPrompt) => (
+                                <motion.div
+                                  key={queuedPrompt.id}
+                                  layout
+                                  initial={{ opacity: 0, scale: 0.97 }}
+                                  animate={{ opacity: 1, scale: 1 }}
+                                  exit={{ opacity: 0, scale: 0.97 }}
+                                  transition={{ duration: 0.15 }}
+                                  className="flex h-7 max-w-[85%] flex-shrink-0 items-center gap-2 rounded-full border border-border bg-card/70 pl-3 pr-1"
+                                >
+                                  <span className="min-w-0 truncate text-sm" title={queuedPrompt.prompt}>
+                                    {queuedPrompt.prompt}
+                                  </span>
+                                  {queuedPromptLabel(queuedPrompt) && (
+                                    <span className="flex-shrink-0 text-xs text-muted-foreground">
+                                      {queuedPromptLabel(queuedPrompt)}
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setQueuedPrompts(prev => prev.filter(p => p.id !== queuedPrompt.id))}
+                                    className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
+                                    aria-label="Remove from queue"
+                                    title="Remove from queue"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                </motion.div>
+                              ))}
+                            </AnimatePresence>
+                          </div>
+                        )}
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              }
+              footerStart={
+                <ProjectFolderPicker
+                  projectPath={projectPath}
+                  // The folder is fixed once the chat has a session or messages
+                  locked={!!effectiveSession || messages.length > 0 || isLoading}
+                  onChange={(path) => {
+                    setProjectPath(path);
+                    setError(null);
+                    onProjectPathChange?.(path);
+                    setTimeout(() => floatingPromptRef.current?.focus(), 0);
+                  }}
+                />
+              }
+              footerInfo={
+                totalTokens > 0 ? (
+                  <span className="px-1.5 tabular-nums" title="Tokens used in this session">
+                    {totalTokens.toLocaleString()} tokens
+                  </span>
+                ) : null
+              }
               extraMenuItems={
                 <>
                   {effectiveSession && (
@@ -1596,27 +1693,6 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
             />
           </div>
 
-          {/* Token Counter - positioned under the Send button */}
-          {totalTokens > 0 && (
-            <div className="fixed bottom-0 left-0 right-0 z-30 pointer-events-none">
-              <div className="max-w-6xl mx-auto">
-                <div className="flex justify-end px-4 pb-2">
-                  <motion.div
-                    initial={{ opacity: 0, scale: 0.8 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.8 }}
-                    className="bg-background/95 backdrop-blur-md border rounded-full px-3 py-1 shadow-lg pointer-events-auto"
-                  >
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <Hash className="h-3 w-3 text-muted-foreground" />
-                      <span className="font-mono">{totalTokens.toLocaleString()}</span>
-                      <span className="text-muted-foreground">tokens</span>
-                    </div>
-                  </motion.div>
-                </div>
-              </div>
-            </div>
-          )}
         </ErrorBoundary>
 
         {/* Timeline */}

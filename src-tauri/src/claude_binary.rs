@@ -30,9 +30,43 @@ pub struct ClaudeInstallation {
     pub installation_type: InstallationType,
 }
 
-/// Main function to find the Claude binary
-/// Checks database first for stored path and preference, then prioritizes accordingly
+/// Main function to find the Claude binary, as a program this OS can start.
 pub fn find_claude_binary(app_handle: &tauri::AppHandle) -> Result<String, String> {
+    find_claude_binary_path(app_handle).map(runnable_claude_path)
+}
+
+/// npm installs `claude` on Windows as three launchers (`claude`, a shell
+/// script; `claude.cmd`; `claude.ps1`) next to `node_modules`. None of them
+/// can be started directly with arguments intact: the extensionless one is
+/// not a Windows program (os error 193). `claude.cmd` only runs
+/// `node_modules/@anthropic-ai/claude-code/bin/claude.exe` (read from the
+/// launcher npm wrote for Claude Code 2.1.336), so that program is used.
+fn runnable_claude_path(path: String) -> String {
+    #[cfg(windows)]
+    {
+        let p = PathBuf::from(&path);
+        let is_exe = p
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if !is_exe {
+            if let Some(dir) = p.parent() {
+                let candidates = [
+                    dir.join("node_modules").join("@anthropic-ai").join("claude-code").join("bin").join("claude.exe"),
+                    PathBuf::from(format!("{}.exe", path)),
+                ];
+                if let Some(found) = candidates.iter().find(|c| c.is_file()) {
+                    info!("Using {} for {}", found.display(), path);
+                    return found.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    path
+}
+
+/// Checks database first for stored path and preference, then prioritizes accordingly
+fn find_claude_binary_path(app_handle: &tauri::AppHandle) -> Result<String, String> {
     info!("Searching for claude binary...");
 
     // First check if we have a stored path and preference in the database
@@ -214,7 +248,7 @@ fn try_which_command() -> Option<ClaudeInstallation> {
 fn try_which_command() -> Option<ClaudeInstallation> {
     debug!("Trying 'where claude' to find binary...");
 
-    match Command::new("where").arg("claude").output() {
+    match hide_console(Command::new("where").arg("claude")).output() {
         Ok(output) if output.status.success() => {
             let output_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
@@ -481,7 +515,7 @@ fn find_standard_installations() -> Vec<ClaudeInstallation> {
     }
 
     // Also check if claude is available in PATH (without full path)
-    if let Ok(output) = Command::new("claude.exe").arg("--version").output() {
+    if let Ok(output) = hide_console(Command::new("claude.exe").arg("--version")).output() {
         if output.status.success() {
             debug!("claude.exe is available in PATH");
             let version = extract_version_from_output(&output.stdout);
@@ -500,7 +534,7 @@ fn find_standard_installations() -> Vec<ClaudeInstallation> {
 
 /// Get Claude version by running --version command
 fn get_claude_version(path: &str) -> Result<Option<String>, String> {
-    match Command::new(path).arg("--version").output() {
+    match hide_console(Command::new(path).arg("--version")).output() {
         Ok(output) => {
             if output.status.success() {
                 Ok(extract_version_from_output(&output.stdout))
@@ -616,10 +650,24 @@ fn compare_versions(a: &str, b: &str) -> Ordering {
     Ordering::Equal
 }
 
+/// Starts `cmd` without a console window. opcode is a GUI app, so on Windows
+/// every console program it starts (claude, where, taskkill, ...) would
+/// otherwise open a console window of its own; their output is captured or
+/// discarded, so the window is never needed.
+pub fn hide_console(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// Helper function to create a Command with proper environment variables
 /// This ensures commands like Claude can find Node.js and other dependencies
 pub fn create_command_with_env(program: &str) -> Command {
     let mut cmd = Command::new(program);
+    hide_console(&mut cmd);
 
     info!("Creating command for: {}", program);
 

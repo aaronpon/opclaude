@@ -88,29 +88,29 @@ html {
 /* Dark theme configuration */
 @theme {
   /* Colors */
-  --color-background: oklch(0.10 0.01 240);
-  --color-foreground: oklch(0.95 0.01 240);
-  --color-card: oklch(0.14 0.01 240);
-  --color-card-foreground: oklch(0.95 0.01 240);
-  --color-popover: oklch(0.13 0.01 240);
-  --color-popover-foreground: oklch(0.95 0.01 240);
-  --color-primary: oklch(0.95 0.01 240);
-  --color-primary-foreground: oklch(0.14 0.01 240);
-  --color-secondary: oklch(0.18 0.01 240);
-  --color-secondary-foreground: oklch(0.95 0.01 240);
-  --color-muted: oklch(0.16 0.01 240);
-  --color-muted-foreground: oklch(0.65 0.01 240);
-  --color-accent: oklch(0.18 0.01 240);
-  --color-accent-foreground: oklch(0.95 0.01 240);
-  --color-destructive: oklch(0.6 0.2 25);
-  --color-destructive-foreground: oklch(0.98 0.01 240);
-  --color-border: oklch(0.20 0.01 240);
-  --color-input: oklch(0.20 0.01 240);
-  --color-ring: oklch(0.50 0.015 240);
-  
+  --color-background: #191919;
+  --color-foreground: #efefef;
+  --color-card: #1f1f1f;
+  --color-card-foreground: #efefef;
+  --color-popover: #303030;
+  --color-popover-foreground: #efefef;
+  --color-primary: #d77757;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #2c2c2c;
+  --color-secondary-foreground: #efefef;
+  --color-muted: #202020;
+  --color-muted-foreground: #9c9c9c;
+  --color-accent: #2c2c2c;
+  --color-accent-foreground: #efefef;
+  --color-destructive: #dc3c3d;
+  --color-destructive-foreground: #ffffff;
+  --color-border: #2c2c2c;
+  --color-input: #383838;
+  --color-ring: #d77757;
+
   /* Additional colors for status messages */
-  --color-green-500: oklch(0.72 0.20 142);
-  --color-green-600: oklch(0.64 0.22 142);
+  --color-green-500: #32d74b;
+  --color-green-600: #10a122;
 
   /* Border radius */
   --radius-sm: 0.25rem;
@@ -120,8 +120,8 @@ html {
   --radius-xl: 1rem;
 
   /* Fonts */
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "Roboto", "Oxygen", "Ubuntu", "Cantarell", "Fira Sans", "Droid Sans", "Helvetica Neue", sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Consolas, "Liberation Mono", Menlo, monospace;
+  --font-sans: "Anthropic Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
   
   /* Font Weights */
   --font-weight-thin: 100;
@@ -171,83 +171,83 @@ html {
 
 /* Light Theme */
 .theme-light {
-  --color-background: oklch(0.98 0.01 240);
-  --color-foreground: oklch(0.12 0.01 240);
-  --color-card: oklch(0.96 0.01 240);
-  --color-card-foreground: oklch(0.12 0.01 240);
-  --color-popover: oklch(0.98 0.01 240);
-  --color-popover-foreground: oklch(0.12 0.01 240);
-  --color-primary: oklch(0.12 0.01 240);
-  --color-primary-foreground: oklch(0.98 0.01 240);
-  --color-secondary: oklch(0.94 0.01 240);
-  --color-secondary-foreground: oklch(0.12 0.01 240);
-  --color-muted: oklch(0.94 0.01 240);
-  --color-muted-foreground: oklch(0.45 0.01 240);
-  --color-accent: oklch(0.94 0.01 240);
-  --color-accent-foreground: oklch(0.12 0.01 240);
-  --color-destructive: oklch(0.6 0.2 25);
-  --color-destructive-foreground: oklch(0.98 0.01 240);
-  --color-border: oklch(0.90 0.01 240);
-  --color-input: oklch(0.90 0.01 240);
-  --color-ring: oklch(0.52 0.015 240);
-  
+  --color-background: #f9f9f9;
+  --color-foreground: #1a1a1a;
+  --color-card: #ffffff;
+  --color-card-foreground: #1a1a1a;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #1a1a1a;
+  --color-primary: #d77757;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #f3f3f3;
+  --color-secondary-foreground: #1a1a1a;
+  --color-muted: #f3f3f3;
+  --color-muted-foreground: #666666;
+  --color-accent: #efefef;
+  --color-accent-foreground: #1a1a1a;
+  --color-destructive: #dc3c3d;
+  --color-destructive-foreground: #ffffff;
+  --color-border: #e6e6e6;
+  --color-input: #e0e0e0;
+  --color-ring: #d77757;
+
   /* Additional colors for status messages */
-  --color-green-500: oklch(0.62 0.20 142);
-  --color-green-600: oklch(0.54 0.22 142);
+  --color-green-500: #10a122;
+  --color-green-600: #0c8a1c;
 }
 
 /* Gray Theme */
 .theme-gray {
-  --color-background: oklch(0.18 0.01 240);
-  --color-foreground: oklch(0.95 0.01 240);
-  --color-card: oklch(0.23 0.01 240);
-  --color-card-foreground: oklch(0.95 0.01 240);
-  --color-popover: oklch(0.21 0.01 240);
-  --color-popover-foreground: oklch(0.95 0.01 240);
-  --color-primary: oklch(0.95 0.01 240);
-  --color-primary-foreground: oklch(0.23 0.01 240);
-  --color-secondary: oklch(0.27 0.01 240);
-  --color-secondary-foreground: oklch(0.95 0.01 240);
-  --color-muted: oklch(0.27 0.01 240);
-  --color-muted-foreground: oklch(0.65 0.01 240);
-  --color-accent: oklch(0.27 0.01 240);
-  --color-accent-foreground: oklch(0.95 0.01 240);
-  --color-destructive: oklch(0.6 0.2 25);
-  --color-destructive-foreground: oklch(0.98 0.01 240);
-  --color-border: oklch(0.32 0.01 240);
-  --color-input: oklch(0.32 0.01 240);
-  --color-ring: oklch(0.55 0.015 240);
-  
+  --color-background: #191919;
+  --color-foreground: #efefef;
+  --color-card: #1f1f1f;
+  --color-card-foreground: #efefef;
+  --color-popover: #303030;
+  --color-popover-foreground: #efefef;
+  --color-primary: #d77757;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #2c2c2c;
+  --color-secondary-foreground: #efefef;
+  --color-muted: #202020;
+  --color-muted-foreground: #9c9c9c;
+  --color-accent: #2c2c2c;
+  --color-accent-foreground: #efefef;
+  --color-destructive: #dc3c3d;
+  --color-destructive-foreground: #ffffff;
+  --color-border: #2c2c2c;
+  --color-input: #383838;
+  --color-ring: #d77757;
+
   /* Additional colors for status messages */
-  --color-green-500: oklch(0.72 0.20 142);
-  --color-green-600: oklch(0.64 0.22 142);
+  --color-green-500: #32d74b;
+  --color-green-600: #10a122;
 }
 
 /* White Theme (High Contrast Light) */
 .theme-white {
-  --color-background: oklch(0.99 0 240);
-  --color-foreground: oklch(0.10 0 240);
-  --color-card: oklch(1.0 0 240);
-  --color-card-foreground: oklch(0.10 0 240);
-  --color-popover: oklch(1.0 0 240);
-  --color-popover-foreground: oklch(0.10 0 240);
-  --color-primary: oklch(0.10 0 240);
-  --color-primary-foreground: oklch(1.0 0 240);
-  --color-secondary: oklch(0.95 0.01 240);
-  --color-secondary-foreground: oklch(0.10 0 240);
-  --color-muted: oklch(0.93 0.01 240);
-  --color-muted-foreground: oklch(0.40 0.01 240);
-  --color-accent: oklch(0.95 0.01 240);
-  --color-accent-foreground: oklch(0.10 0 240);
-  --color-destructive: oklch(0.55 0.25 25);
-  --color-destructive-foreground: oklch(1.0 0 240);
-  --color-border: oklch(0.88 0.01 240);
-  --color-input: oklch(0.88 0.01 240);
-  --color-ring: oklch(0.45 0.015 240);
-  
+  --color-background: #f9f9f9;
+  --color-foreground: #1a1a1a;
+  --color-card: #ffffff;
+  --color-card-foreground: #1a1a1a;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #1a1a1a;
+  --color-primary: #d77757;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #f3f3f3;
+  --color-secondary-foreground: #1a1a1a;
+  --color-muted: #f3f3f3;
+  --color-muted-foreground: #666666;
+  --color-accent: #efefef;
+  --color-accent-foreground: #1a1a1a;
+  --color-destructive: #dc3c3d;
+  --color-destructive-foreground: #ffffff;
+  --color-border: #e6e6e6;
+  --color-input: #e0e0e0;
+  --color-ring: #d77757;
+
   /* Additional colors for status messages */
-  --color-green-500: oklch(0.55 0.25 142);
-  --color-green-600: oklch(0.47 0.27 142);
+  --color-green-500: #10a122;
+  --color-green-600: #0c8a1c;
 }
 
 /* Custom Theme - CSS variables will be set dynamically by ThemeContext */
@@ -604,15 +604,32 @@ html.is-macos body {
   font-weight: 600;
 }
 
+/* Tailwind's reset removes list markers; replies need their bullets and numbers */
 .prose ol, .prose ul {
-  margin-top: 1.25em;
-  margin-bottom: 1.25em;
-  padding-left: 1.625em;
+  margin-top: 0.75em;
+  margin-bottom: 0.75em;
+  padding-left: 1.5em;
+}
+
+.prose ul {
+  list-style-type: disc;
+}
+
+.prose ol {
+  list-style-type: decimal;
+}
+
+.prose ul ul {
+  list-style-type: circle;
+}
+
+.prose li::marker {
+  color: var(--color-muted-foreground);
 }
 
 .prose li {
-  margin-top: 0.5em;
-  margin-bottom: 0.5em;
+  margin-top: 0.25em;
+  margin-bottom: 0.25em;
 }
 
 .prose > ul > li p {
@@ -982,3 +999,27 @@ code::-webkit-scrollbar-thumb:hover {
 .image-move-to-input {
   animation: moveToInput 0.8s ease-in-out forwards;
 } 
+
+/* Chat text in Claude Code's proportions: 15px body, relaxed line height,
+   inline code on a subtle chip without the typography plugin's backticks. */
+.claude-assistant {
+  font-size: 0.9375rem;
+  line-height: 1.65;
+}
+.claude-assistant .prose {
+  font-size: inherit;
+  line-height: inherit;
+  color: var(--color-foreground);
+  max-width: none;
+}
+.claude-assistant :not(pre) > code {
+  background: var(--color-secondary);
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  font-size: 0.875em;
+  font-weight: 400;
+}
+.claude-assistant :not(pre) > code::before,
+.claude-assistant :not(pre) > code::after {
+  content: none;
+}

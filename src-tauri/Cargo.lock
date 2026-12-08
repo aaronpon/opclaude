@@ -3548,7 +3548,7 @@ checksum = "a4895175b425cb1f87721b59f0f286c2092bd4af812243672510e1ac53e2e0ad"
 
 [[package]]
 name = "opcode"
-version = "0.2.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3592,6 +3592,7 @@ dependencies = [
  "walkdir",
  "which",
  "window-vibrancy 0.5.3",
+ "windows-sys 0.59.0",
  "zstd",
 ]
 

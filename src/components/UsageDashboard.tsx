@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
+import { modelDisplayName } from "@/lib/modelName";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -64,15 +65,7 @@ export const UsageDashboard: React.FC<UsageDashboardProps> = ({ }) => {
     return formatNumber(num);
   }, [formatNumber]);
 
-  const getModelDisplayName = useCallback((model: string): string => {
-    const modelMap: Record<string, string> = {
-      "claude-4-opus": "Opus 4",
-      "claude-4-sonnet": "Sonnet 4",
-      "claude-3.5-sonnet": "Sonnet 3.5",
-      "claude-3-opus": "Opus 3",
-    };
-    return modelMap[model] || model;
-  }, []);
+  const getModelDisplayName = useCallback((model: string): string => modelDisplayName(model), []);
 
   // Function to get cached data or null
   const getCachedData = useCallback((key: string) => {
@@ -208,7 +201,9 @@ export const UsageDashboard: React.FC<UsageDashboardProps> = ({ }) => {
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <Card className="p-4 shimmer-hover">
           <div>
-            <p className="text-caption text-muted-foreground">Total Cost</p>
+            <p className="text-caption text-muted-foreground" title="What these tokens would cost at Anthropic API list prices. A Claude plan is billed by its subscription, not by this.">
+              Implied API cost
+            </p>
             <p className="text-display-2 mt-1">
               {formatCurrency(stats.total_cost)}
             </p>
@@ -235,7 +230,7 @@ export const UsageDashboard: React.FC<UsageDashboardProps> = ({ }) => {
 
         <Card className="p-4 shimmer-hover">
           <div>
-            <p className="text-caption text-muted-foreground">Avg Cost/Session</p>
+            <p className="text-caption text-muted-foreground">Avg API cost/session</p>
             <p className="text-display-2 mt-1">
               {formatCurrency(
                 stats.total_sessions > 0 
@@ -320,7 +315,7 @@ export const UsageDashboard: React.FC<UsageDashboardProps> = ({ }) => {
             <div>
               <h1 className="text-heading-1">Usage Dashboard</h1>
               <p className="mt-1 text-body-small text-muted-foreground">
-                Track your Claude Code usage and costs
+                Claude Code token use, and what it would cost at Anthropic API prices
               </p>
             </div>
             {/* Date Range Filter */}
@@ -377,25 +372,26 @@ export const UsageDashboard: React.FC<UsageDashboardProps> = ({ }) => {
                 {/* Overview Tab */}
                 <TabsContent value="overview" className="space-y-6 mt-6">
                   <Card className="p-6">
-                    <h3 className="text-label mb-4">Token Breakdown</h3>
+                    <h3 className="text-label mb-4">Tokens and implied API cost</h3>
                     <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                      <div>
-                        <p className="text-caption text-muted-foreground">Input Tokens</p>
-                        <p className="text-heading-4">{formatTokens(stats.total_input_tokens)}</p>
-                      </div>
-                      <div>
-                        <p className="text-caption text-muted-foreground">Output Tokens</p>
-                        <p className="text-heading-4">{formatTokens(stats.total_output_tokens)}</p>
-                      </div>
-                      <div>
-                        <p className="text-caption text-muted-foreground">Cache Write</p>
-                        <p className="text-heading-4">{formatTokens(stats.total_cache_creation_tokens)}</p>
-                      </div>
-                      <div>
-                        <p className="text-caption text-muted-foreground">Cache Read</p>
-                        <p className="text-heading-4">{formatTokens(stats.total_cache_read_tokens)}</p>
-                      </div>
+                      {[
+                        ["Input", stats.total_input_tokens, stats.total_input_cost],
+                        ["Output", stats.total_output_tokens, stats.total_output_cost],
+                        ["Cache write", stats.total_cache_creation_tokens, stats.total_cache_write_cost],
+                        ["Cache read", stats.total_cache_read_tokens, stats.total_cache_read_cost],
+                      ].map(([label, tokens, cost]) => (
+                        <div key={label as string}>
+                          <p className="text-caption text-muted-foreground">{label} tokens</p>
+                          <p className="text-heading-4">{formatTokens(tokens as number)}</p>
+                          <p className="text-caption text-muted-foreground">{formatCurrency(cost as number)}</p>
+                        </div>
+                      ))}
                     </div>
+                    <p className="text-caption text-muted-foreground mt-4">
+                      At Anthropic API list prices for each model, with 5-minute and 1-hour cache writes priced separately.
+                      {stats.unpriced_models.length > 0 &&
+                        ` No API price for ${stats.unpriced_models.join(", ")}: their tokens are counted without a cost.`}
+                    </p>
                   </Card>
 
                   {/* Quick Stats */}
@@ -438,26 +434,24 @@ export const UsageDashboard: React.FC<UsageDashboardProps> = ({ }) => {
                                 </span>
                               </div>
                               <span className="text-sm font-semibold">
-                                {formatCurrency(model.total_cost)}
+                                {model.priced ? formatCurrency(model.total_cost) : "No API price"}
                               </span>
                             </div>
                             <div className="grid grid-cols-4 gap-2 text-xs">
-                              <div>
-                                <span className="text-muted-foreground">Input: </span>
-                                <span className="font-medium">{formatTokens(model.input_tokens)}</span>
-                              </div>
-                              <div>
-                                <span className="text-muted-foreground">Output: </span>
-                                <span className="font-medium">{formatTokens(model.output_tokens)}</span>
-                              </div>
-                              <div>
-                                <span className="text-muted-foreground">Cache W: </span>
-                                <span className="font-medium">{formatTokens(model.cache_creation_tokens)}</span>
-                              </div>
-                              <div>
-                                <span className="text-muted-foreground">Cache R: </span>
-                                <span className="font-medium">{formatTokens(model.cache_read_tokens)}</span>
-                              </div>
+                              {[
+                                ["Input", model.input_tokens, model.input_cost],
+                                ["Output", model.output_tokens, model.output_cost],
+                                ["Cache W", model.cache_creation_tokens, model.cache_write_cost],
+                                ["Cache R", model.cache_read_tokens, model.cache_read_cost],
+                              ].map(([label, tokens, cost]) => (
+                                <div key={label as string}>
+                                  <span className="text-muted-foreground">{label}: </span>
+                                  <span className="font-medium">{formatTokens(tokens as number)}</span>
+                                  {model.priced && (
+                                    <span className="text-muted-foreground"> · {formatCurrency(cost as number)}</span>
+                                  )}
+                                </div>
+                              ))}
                             </div>
                             </div>
                           ))}

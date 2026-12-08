@@ -1,9 +1,12 @@
-import React, { Suspense, lazy, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import React, { Suspense, lazy, useEffect, useRef } from 'react';
+import { listen } from '@tauri-apps/api/event';
+import { buildProjectPathIndex, projectIdForPath, projectNameFromPath } from "@/lib/projectPaths";
+import { chatSummary } from "@/lib/chatTitle";
+import { motion } from 'framer-motion';
 import { useTabState } from '@/hooks/useTabState';
 import { useScreenTracking } from '@/hooks/useAnalytics';
 import { Tab } from '@/contexts/TabContext';
-import { Loader2, Plus, ArrowLeft } from 'lucide-react';
+import { Loader2, Plus, ArrowLeft, FolderOpen } from 'lucide-react';
 import { api, type Project, type Session, type ClaudeMdFile } from '@/lib/api';
 import { ProjectList } from '@/components/ProjectList';
 import { SessionList } from '@/components/SessionList';
@@ -29,7 +32,7 @@ interface TabPanelProps {
 }
 
 const TabPanel: React.FC<TabPanelProps> = ({ tab, isActive }) => {
-  const { updateTab } = useTabState();
+  const { updateTab, findTabBySessionId } = useTabState();
   const [projects, setProjects] = React.useState<Project[]>([]);
   const [selectedProject, setSelectedProject] = React.useState<Project | null>(null);
   const [sessions, setSessions] = React.useState<Session[]>([]);
@@ -69,7 +72,7 @@ const TabPanel: React.FC<TabPanelProps> = ({ tab, isActive }) => {
       setSelectedProject(project);
       
       // Update tab title to show project name
-      const projectName = project.path.split('/').pop() || 'Project';
+      const projectName = projectNameFromPath(project.path, 'Project');
       updateTab(tab.id, {
         title: projectName
       });
@@ -110,7 +113,7 @@ const TabPanel: React.FC<TabPanelProps> = ({ tab, isActive }) => {
   const handleNewSession = () => {
     // Update current tab to show new chat session instead of creating a new tab
     if (selectedProject) {
-      const projectName = selectedProject.path.split('/').pop() || 'Session';
+      const projectName = projectNameFromPath(selectedProject.path, 'Session');
       updateTab(tab.id, {
         type: 'chat',
         title: projectName,
@@ -129,8 +132,11 @@ const TabPanel: React.FC<TabPanelProps> = ({ tab, isActive }) => {
     }
   };
   
-  // Panel visibility - hide when not active
-  const panelVisibilityClass = isActive ? "" : "hidden";
+  // An inactive panel stays laid out, only invisible, behind the active one.
+  // With display:none the browser drops a chat's scroll position and the
+  // message list (which draws only the rows in view) would draw rows for the
+  // old position: the chat showed blank or half-way up when switched back to.
+  const panelVisibilityClass = isActive ? "" : "invisible pointer-events-none absolute inset-0";
   
   const renderContent = () => {
     switch (tab.type) {
@@ -167,7 +173,7 @@ const TabPanel: React.FC<TabPanelProps> = ({ tab, isActive }) => {
                           </motion.div>
                           <div>
                             <h1 className="text-3xl font-bold tracking-tight">
-                              {selectedProject.path.split('/').pop()}
+                              {projectNameFromPath(selectedProject.path)}
                             </h1>
                             <p className="mt-1 text-sm text-muted-foreground">
                               {`${sessions.length} session${sessions.length !== 1 ? 's' : ''}`}
@@ -214,10 +220,14 @@ const TabPanel: React.FC<TabPanelProps> = ({ tab, isActive }) => {
                         sessions={sessions}
                         projectPath={selectedProject.path}
                         onSessionClick={(session) => {
+                          // A chat already open for the session has been
+                          // brought to the front (claude-session-selected);
+                          // a second tab on one session is not made
+                          if (findTabBySessionId(session.id)) return;
                           // Update current tab to show the selected session
                           updateTab(tab.id, {
                             type: 'chat',
-                            title: session.project_path.split('/').pop() || 'Session',
+                            title: projectNameFromPath(session.project_path, 'Session'),
                             sessionId: session.id,
                             sessionData: session,
                             initialProjectPath: session.project_path
@@ -249,6 +259,9 @@ const TabPanel: React.FC<TabPanelProps> = ({ tab, isActive }) => {
         return (
           <div className="h-full">
             <ClaudeCodeSession
+              // /clear gives the chat a new key, so its state starts empty
+              key={`${tab.id}:${tab.clearedAt ?? 0}`}
+              isActive={isActive}
               session={tab.sessionData} // Pass the full session object if available
               initialProjectPath={tab.initialProjectPath || tab.sessionId}
               onBack={() => {
@@ -259,11 +272,40 @@ const TabPanel: React.FC<TabPanelProps> = ({ tab, isActive }) => {
                 });
               }}
               onProjectPathChange={(path: string) => {
-                // Update tab title with directory name
-                const dirName = path.split('/').pop() || path.split('\\').pop() || 'Session';
+                // Name the tab after the folder, and keep the folder with the
+                // tab so a chat whose folder was picked in it reopens there
+                const dirName = projectNameFromPath(path, 'Session');
+                const updates: Partial<Tab> = {};
+                if (tab.title !== dirName) updates.title = dirName;
+                if (tab.initialProjectPath !== path) updates.initialProjectPath = path;
+                if (Object.keys(updates).length > 0) updateTab(tab.id, updates);
+              }}
+              onStreamingChange={(isStreaming: boolean, sessionId: string | null) => {
+                // The sidebar shows a spinner on running chats and finds a
+                // chat's tab by its session id
+                const status = isStreaming ? 'running' : 'idle';
+                const updates: Partial<Tab> = {};
+                if (tab.status !== status) updates.status = status;
+                if (sessionId && tab.sessionId !== sessionId) updates.sessionId = sessionId;
+                if (Object.keys(updates).length > 0) updateTab(tab.id, updates);
+              }}
+              onBackgroundTasksChange={(tasks: string[]) => {
+                // The sidebar marks a chat that still runs a shell or terminal
+                const had = tab.backgroundTasks ?? [];
+                if (had.length === tasks.length && had.every((t, i) => t === tasks[i])) return;
+                updateTab(tab.id, { backgroundTasks: tasks });
+              }}
+              onClear={() => {
                 updateTab(tab.id, {
-                  title: dirName
+                  sessionId: undefined,
+                  sessionData: undefined,
+                  summary: undefined,
+                  status: 'idle',
+                  clearedAt: Date.now(),
                 });
+              }}
+              onPromptSent={(prompt: string) => {
+                if (!tab.summary) updateTab(tab.id, { summary: chatSummary(prompt) });
               }}
             />
           </div>
@@ -375,13 +417,9 @@ const TabPanel: React.FC<TabPanelProps> = ({ tab, isActive }) => {
 
   return (
     <>
-      <motion.div
-        initial={{ opacity: 0, y: 8 }}
-        animate={{ opacity: 1, y: 0 }}
-        exit={{ opacity: 0, y: -8 }}
-        transition={{ duration: 0.15 }}
-        className={`h-full w-full ${panelVisibilityClass}`}
-      >
+      {/* Not animated: panels are shown and hidden in place, and a fade on
+          opening or closing a tab drew it over the chat now in front. */}
+      <div className={`h-full w-full ${panelVisibilityClass}`}>
         <Suspense
           fallback={
             <div className="flex items-center justify-center h-full">
@@ -391,14 +429,55 @@ const TabPanel: React.FC<TabPanelProps> = ({ tab, isActive }) => {
         >
           {renderContent()}
         </Suspense>
-      </motion.div>
+      </div>
 
     </>
   );
 };
 
 export const TabContent: React.FC = () => {
-  const { tabs, activeTabId, createChatTab, createProjectsTab, findTabBySessionId, createClaudeFileTab, createAgentExecutionTab, createCreateAgentTab, createImportAgentTab, closeTab, updateTab } = useTabState();
+  const { tabs, activeTabId, createChatTab, addBackgroundChatTab, createProjectsTab, findTabBySessionId, createClaudeFileTab, createAgentExecutionTab, createCreateAgentTab, createImportAgentTab, closeTab, updateTab } = useTabState();
+
+  // A chat Telegram messages go to is listed in the sidebar even when it was
+  // closed or not reopened after a restart. It is added behind the chat in
+  // front, which keeps its place.
+  const findTabRef = useRef(findTabBySessionId);
+  findTabRef.current = findTabBySessionId;
+  const addBackgroundRef = useRef(addBackgroundChatTab);
+  addBackgroundRef.current = addBackgroundChatTab;
+  useEffect(() => {
+    const opening = new Set<string>();
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    listen<{ sessionId: string; projectPath: string }>('telegram-chat', async ({ payload }) => {
+      const { sessionId, projectPath } = payload;
+      if (findTabRef.current(sessionId) || opening.has(sessionId)) return;
+      opening.add(sessionId);
+      try {
+        const projectId = projectIdForPath(projectPath, buildProjectPathIndex(await api.listProjects()));
+        if (!projectId) return;
+        const sessions = await api.getProjectSessions(projectId).catch(() => [] as Session[]);
+        const session: Session = sessions.find((s) => s.id === sessionId) ?? {
+          id: sessionId,
+          project_id: projectId,
+          project_path: projectPath,
+          created_at: Date.now() / 1000,
+        };
+        if (!disposed && !findTabRef.current(sessionId)) addBackgroundRef.current(session);
+      } catch (error) {
+        console.warn('Could not list the Telegram chat:', error);
+      } finally {
+        opening.delete(sessionId);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
   
   // Listen for events to open sessions in tabs
   useEffect(() => {
@@ -411,17 +490,19 @@ export const TabContent: React.FC = () => {
         // Update existing tab with session data and switch to it
         updateTab(existingTab.id, {
           sessionData: session,
-          title: session.project_path.split('/').pop() || 'Session'
+          title: projectNameFromPath(session.project_path, 'Session'),
+          summary: existingTab.summary || chatSummary(session.first_message),
         });
         window.dispatchEvent(new CustomEvent('switch-to-tab', { detail: { tabId: existingTab.id } }));
       } else {
         // Create new tab for this session
-        const projectName = session.project_path.split('/').pop() || 'Session';
+        const projectName = projectNameFromPath(session.project_path, 'Session');
         const newTabId = createChatTab(session.id, projectName, session.project_path);
         // Update the new tab with session data
         updateTab(newTabId, {
           sessionData: session,
-          initialProjectPath: session.project_path
+          initialProjectPath: session.project_path,
+          summary: chatSummary(session.first_message),
         });
       }
     };
@@ -457,7 +538,8 @@ export const TabContent: React.FC = () => {
         // If tab exists, just switch to it
         updateTab(existingTab.id, {
           sessionData: session,
-          title: session.project_path.split('/').pop() || 'Session',
+          title: projectNameFromPath(session.project_path, 'Session'),
+          summary: existingTab.summary || chatSummary(session.first_message),
         });
         window.dispatchEvent(new CustomEvent('switch-to-tab', { detail: { tabId: existingTab.id } }));
       } else {
@@ -467,17 +549,19 @@ export const TabContent: React.FC = () => {
         if (currentTab && currentTab.type === 'projects') {
           updateTab(currentTab.id, {
             type: 'chat',
-            title: session.project_path.split('/').pop() || 'Session',
+            title: projectNameFromPath(session.project_path, 'Session'),
             sessionId: session.id,
             sessionData: session,
-            initialProjectPath: session.project_path
+            initialProjectPath: session.project_path,
+            summary: chatSummary(session.first_message),
           });
         } else {
-          const projectName = session.project_path.split('/').pop() || 'Session';
+          const projectName = projectNameFromPath(session.project_path, 'Session');
           const newTabId = createChatTab(session.id, projectName, session.project_path);
           updateTab(newTabId, {
             sessionData: session,
             initialProjectPath: session.project_path,
+            summary: chatSummary(session.first_message),
           });
         }
       }
@@ -499,32 +583,34 @@ export const TabContent: React.FC = () => {
       window.removeEventListener('close-tab', handleCloseTab as EventListener);
       window.removeEventListener('claude-session-selected', handleClaudeSessionSelected as EventListener);
     };
-  }, [createChatTab, findTabBySessionId, createClaudeFileTab, createAgentExecutionTab, createCreateAgentTab, createImportAgentTab, closeTab, updateTab]);
+    // `tabs` and `activeTabId` too: the session-selected handler decides from
+    // them which tab to turn into the chat
+  }, [tabs, activeTabId, createChatTab, findTabBySessionId, createClaudeFileTab, createAgentExecutionTab, createCreateAgentTab, createImportAgentTab, closeTab, updateTab]);
   
   return (
     <div className="flex-1 h-full relative">
-      <AnimatePresence mode="wait">
-        {tabs.map((tab) => (
-          <TabPanel
-            key={tab.id}
-            tab={tab}
-            isActive={tab.id === activeTabId}
-          />
-        ))}
-      </AnimatePresence>
+      {tabs.map((tab) => (
+        <TabPanel
+          key={tab.id}
+          tab={tab}
+          isActive={tab.id === activeTabId}
+        />
+      ))}
       
       {tabs.length === 0 && (
-        <div className="flex items-center justify-center h-full text-muted-foreground">
-          <div className="text-center">
-            <p className="text-lg mb-2">No projects open</p>
-            <p className="text-sm mb-4">Click to start a new project</p>
-            <Button
-              onClick={() => createProjectsTab()}
-              size="default"
-            >
-              <Plus className="w-4 h-4 mr-2" />
-              New Project
-            </Button>
+        <div className="flex items-center justify-center h-full">
+          <div className="text-center space-y-5">
+            <h1 className="text-3xl font-serif tracking-tight text-foreground">What are we working on?</h1>
+            <div className="flex items-center justify-center gap-2">
+              <Button onClick={() => createChatTab()} size="default">
+                <Plus className="w-4 h-4 mr-2" />
+                New session
+              </Button>
+              <Button onClick={() => createProjectsTab()} size="default" variant="outline">
+                <FolderOpen className="w-4 h-4 mr-2" />
+                Open a project
+              </Button>
+            </div>
           </div>
         </div>
       )}

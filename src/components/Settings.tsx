@@ -1,4 +1,8 @@
 import React, { useState, useEffect } from "react";
+import { useAutoContinue, useShowThinking, useShowToolCalls } from "@/hooks/useShowThinking";
+import { AutoSwitchSettings } from "./AutoSwitchSettings";
+import { SelectComponent } from "@/components/ui/select";
+import type { TelegramMode } from "@/lib/api";
 import { motion, AnimatePresence } from "framer-motion";
 import { 
   Plus, 
@@ -6,7 +10,6 @@ import {
   Save, 
   AlertCircle,
   Loader2,
-  Shield,
   Check,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -28,7 +31,6 @@ import { HooksEditor } from "./HooksEditor";
 import { SlashCommandsManager } from "./SlashCommandsManager";
 import { ProxySettings } from "./ProxySettings";
 import { useTheme, useTrackEvent } from "@/hooks";
-import { analytics } from "@/lib/analytics";
 import { TabPersistenceService } from "@/services/tabPersistence";
 
 interface SettingsProps {
@@ -61,6 +63,17 @@ export const Settings: React.FC<SettingsProps> = ({
   className,
 }) => {
   const [settings, setSettings] = useState<ClaudeSettings | null>(null);
+  const [showThinking, setShowThinking] = useShowThinking();
+  const [showToolCalls, setShowToolCalls] = useShowToolCalls();
+  const [autoContinue, setAutoContinue] = useAutoContinue();
+  const [telegramMode, setTelegramMode] = useState<TelegramMode | null>(null);
+  useEffect(() => {
+    api.telegramBridgeStatus().then((s) => setTelegramMode(s.mode)).catch(() => {});
+  }, []);
+  const [browserControl, setBrowserControl] = useState<boolean | null>(null);
+  useEffect(() => {
+    api.browserControlStatus().then(setBrowserControl).catch(() => {});
+  }, []);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -89,7 +102,6 @@ export const Settings: React.FC<SettingsProps> = ({
   const saveProxySettings = React.useRef<(() => Promise<void>) | null>(null);
   
   // Analytics state
-  const [analyticsEnabled, setAnalyticsEnabled] = useState(false);
   const trackEvent = useTrackEvent();
   
   // Tab persistence state
@@ -101,7 +113,6 @@ export const Settings: React.FC<SettingsProps> = ({
   useEffect(() => {
     loadSettings();
     loadClaudeBinaryPath();
-    loadAnalyticsSettings();
     // Load tab persistence setting
     setTabPersistenceEnabled(TabPersistenceService.isEnabled());
     // Load startup intro setting (default to true if not set)
@@ -110,16 +121,6 @@ export const Settings: React.FC<SettingsProps> = ({
       setStartupIntroEnabled(pref === null ? true : pref === 'true');
     })();
   }, []);
-
-  /**
-   * Loads analytics settings
-   */
-  const loadAnalyticsSettings = async () => {
-    const settings = analytics.getSettings();
-    if (settings) {
-      setAnalyticsEnabled(settings.enabled);
-    }
-  };
 
   /**
    * Loads the current Claude binary path
@@ -628,6 +629,103 @@ export const Settings: React.FC<SettingsProps> = ({
                       />
                     </div>
                     
+                    {/* Show thinking (opcode only, applies immediately) */}
+                    <div className="flex items-center justify-between">
+                      <div className="space-y-0.5 flex-1">
+                        <Label htmlFor="show-thinking">Show thinking</Label>
+                        <p className="text-caption text-muted-foreground">
+                          Show Claude's thinking blocks in chat. Takes effect right away.
+                        </p>
+                      </div>
+                      <Switch
+                        id="show-thinking"
+                        checked={showThinking}
+                        onCheckedChange={setShowThinking}
+                      />
+                    </div>
+
+                    {/* Show tool calls (opcode only, applies immediately) */}
+                    <div className="flex items-center justify-between">
+                      <div className="space-y-0.5 flex-1">
+                        <Label htmlFor="show-tool-calls">Show tool calls</Label>
+                        <p className="text-caption text-muted-foreground">
+                          Show the commands and tools Claude runs (Bash, Read, Edit, …) in chat. Takes effect right away.
+                        </p>
+                      </div>
+                      <Switch
+                        id="show-tool-calls"
+                        checked={showToolCalls}
+                        onCheckedChange={setShowToolCalls}
+                      />
+                    </div>
+
+                    {/* Auto-continue after a usage limit (opcode only, applies right away) */}
+                    <div className="flex items-center justify-between">
+                      <div className="space-y-0.5 flex-1">
+                        <Label htmlFor="auto-continue">Continue after usage limits</Label>
+                        <p className="text-caption text-muted-foreground">
+                          When a reply stops on a usage limit, switch to another cswap account with room and continue, or continue by itself once the limit resets. Works while opclaude is open.
+                        </p>
+                      </div>
+                      <Switch
+                        id="auto-continue"
+                        checked={autoContinue}
+                        onCheckedChange={setAutoContinue}
+                      />
+                    </div>
+
+                    {/* Telegram (opcode only, applies right away) */}
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="space-y-0.5 flex-1">
+                        <Label>Telegram</Label>
+                        <p className="text-caption text-muted-foreground">
+                          Messages to your Telegram bot go to the chat you last sent a prompt in, and Claude's answer goes back.
+                          The opclaude bridge reads the bot itself and works with every cswap account; send /help to the bot for its commands.
+                          The Claude plugin uses Claude Code's channel instead. Only one program can read the bot at a time.
+                        </p>
+                      </div>
+                      <SelectComponent
+                        className="w-52"
+                        value={telegramMode ?? "bridge"}
+                        disabled={telegramMode === null}
+                        onValueChange={(value) => {
+                          const mode = value as TelegramMode;
+                          setTelegramMode(mode);
+                          api.telegramSetMode(mode).catch(() => {});
+                        }}
+                        options={[
+                          { value: "bridge", label: "opclaude bridge" },
+                          { value: "plugin", label: "Claude plugin" },
+                          { value: "off", label: "Off" },
+                        ]}
+                      />
+                    </div>
+
+                    {/* Browser control: Claude in Chrome for chats (opcode only) */}
+                    <div className="flex items-center justify-between">
+                      <div className="space-y-0.5 flex-1">
+                        <Label htmlFor="browser-control">Browser control</Label>
+                        <p className="text-caption text-muted-foreground">
+                          Let Claude use your Chrome through the Claude in Chrome extension, which must be installed and signed in.
+                          Applies from the next prompt.
+                        </p>
+                      </div>
+                      <Switch
+                        id="browser-control"
+                        checked={browserControl ?? true}
+                        disabled={browserControl === null}
+                        onCheckedChange={(on) => {
+                          setBrowserControl(on);
+                          api.browserSetEnabled(on).catch(() => setBrowserControl(!on));
+                        }}
+                      />
+                    </div>
+
+                    {/* claude-swap auto-switch (opcode runs cswap auto) */}
+                    <div className="border-t border-border pt-4">
+                      <AutoSwitchSettings />
+                    </div>
+
                     {/* Cleanup Period */}
                     <div className="space-y-2">
                       <div className="flex items-center justify-between">
@@ -669,50 +767,6 @@ export const Settings: React.FC<SettingsProps> = ({
 
                     {/* Separator */}
                     <div className="border-t border-border pt-4 mt-6" />
-                    
-                    {/* Analytics Toggle */}
-                    <div className="flex items-center justify-between">
-                      <div className="space-y-1">
-                        <Label htmlFor="analytics-enabled">Enable Analytics</Label>
-                        <p className="text-caption text-muted-foreground">
-                          Help improve opcode by sharing anonymous usage data
-                        </p>
-                      </div>
-                      <Switch
-                        id="analytics-enabled"
-                        checked={analyticsEnabled}
-                        onCheckedChange={async (checked) => {
-                          if (checked) {
-                            await analytics.enable();
-                            setAnalyticsEnabled(true);
-                            trackEvent.settingsChanged('analytics_enabled', true);
-                            setToast({ message: "Analytics enabled", type: "success" });
-                          } else {
-                            await analytics.disable();
-                            setAnalyticsEnabled(false);
-                            trackEvent.settingsChanged('analytics_enabled', false);
-                            setToast({ message: "Analytics disabled", type: "success" });
-                          }
-                        }}
-                      />
-                    </div>
-                    
-                    {/* Privacy Info */}
-                    {analyticsEnabled && (
-                      <div className="rounded-lg border border-border bg-muted/50 p-3">
-                        <div className="flex gap-2">
-                          <Shield className="h-4 w-4 text-primary flex-shrink-0 mt-0.5" />
-                          <div className="space-y-1">
-                            <p className="text-xs font-medium text-foreground">Your privacy is protected</p>
-                            <ul className="text-xs text-muted-foreground space-y-0.5">
-                              <li>• No personal information or file contents collected</li>
-                              <li>• All data is anonymous with random IDs</li>
-                              <li>• You can disable analytics at any time</li>
-                            </ul>
-                          </div>
-                        </div>
-                      </div>
-                    )}
                     
                     {/* Tab Persistence Toggle */}
                     <div className="flex items-center justify-between">

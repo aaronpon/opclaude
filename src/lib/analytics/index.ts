@@ -27,8 +27,9 @@ class AnalyticsService {
     
     // Default configuration - pulled from Vite environment variables
     this.config = {
-      apiKey: 'phc_6seRe1SJkFckJU2qQWeeIy62kaSoaUbCsdVCm1TQZg8',
-      apiHost: 'https://us.i.posthog.com',
+      // opclaude sends no analytics: no PostHog project is configured
+      apiKey: '',
+      apiHost: '',
       persistence: 'localStorage',
       autocapture: false, // We'll manually track events
       disable_session_recording: true, // Privacy first
@@ -65,6 +66,9 @@ class AnalyticsService {
   }
   
   private initializePostHog(settings: AnalyticsSettings): void {
+    // opclaude sends no analytics (upstream opcode reported to its own
+    // PostHog project): nothing is initialised and no event leaves the app.
+    if (!this.config.apiKey) return;
     try {
       posthog.init(this.config.apiKey, {
         api_host: this.config.apiHost,

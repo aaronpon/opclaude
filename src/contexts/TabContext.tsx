@@ -2,20 +2,23 @@ import React, { createContext, useState, useContext, useCallback, useEffect, use
 import { TabPersistenceService } from '@/services/tabPersistence';
 import { SessionPersistenceService } from '@/services/sessionPersistence';
 import { api } from '@/lib/api';
-import { buildProjectPathIndex, resolveRestoredProjectPath } from '@/lib/projectPaths';
+import { buildProjectPathIndex, projectIdForPath, projectNameFromPath, resolveRestoredProjectPath } from '@/lib/projectPaths';
 
 export interface Tab {
   id: string;
   type: 'chat' | 'agent' | 'agents' | 'projects' | 'usage' | 'mcp' | 'settings' | 'claude-md' | 'claude-file' | 'agent-execution' | 'create-agent' | 'import-agent';
   title: string;
+  summary?: string; // for chat tabs - the session's first prompt, shown in the sidebar
   sessionId?: string;  // for chat tabs
   sessionData?: any; // for chat tabs - stores full session object
   agentRunId?: string; // for agent tabs
   agentData?: any; // for agent-execution tabs
   claudeFileId?: string; // for claude-file tabs
   initialProjectPath?: string; // for chat tabs
+  clearedAt?: number; // for chat tabs - when /clear last emptied it
   projectPath?: string; // for agent-execution tabs
   status: 'active' | 'idle' | 'running' | 'complete' | 'error';
+  backgroundTasks?: string[]; // for chat tabs - what its Claude Code runs in the background now; not saved
   hasUnsavedChanges: boolean;
   order: number;
   icon?: string;
@@ -23,10 +26,23 @@ export interface Tab {
   updatedAt: Date;
 }
 
+const PAGE_TYPES: ReadonlySet<Tab['type']> = new Set<Tab['type']>([
+  'projects', 'agents', 'usage', 'mcp', 'settings', 'claude-md', 'claude-file', 'create-agent', 'import-agent',
+]);
+
+/**
+ * A page (Projects, Settings, Usage...) rather than a chat or agent run. The
+ * window shows at most one page tab; the sidebar lists only the other tabs.
+ */
+export function isPageTab(tab: Pick<Tab, 'type'>): boolean {
+  return PAGE_TYPES.has(tab.type);
+}
+
 interface TabContextType {
   tabs: Tab[];
   activeTabId: string | null;
-  addTab: (tab: Omit<Tab, 'id' | 'order' | 'createdAt' | 'updatedAt'>) => string;
+  /** Adds a tab and, unless `activate` is false, brings it to the front. */
+  addTab: (tab: Omit<Tab, 'id' | 'order' | 'createdAt' | 'updatedAt'>, activate?: boolean) => string;
   removeTab: (id: string) => void;
   updateTab: (id: string, updates: Partial<Tab>) => void;
   setActiveTab: (id: string) => void;
@@ -45,6 +61,9 @@ export const TabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const isInitialized = useRef(false);
+  // Set once the saved tabs are in state: saving before then would overwrite
+  // them with the empty list the provider starts with.
+  const isLoaded = useRef(false);
   const saveTimeoutRef = useRef<NodeJS.Timeout>();
 
   // Load tabs from storage on mount
@@ -75,8 +94,37 @@ export const TabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // For chat tabs, restore session data
       const restoredTabs = await Promise.all(savedTabs.map(async (tab) => {
         if (tab.type === 'chat' && tab.sessionId) {
-          // Check if session can be restored
-          const storedData = SessionPersistenceService.loadSession(tab.sessionId);
+          // Check if session can be restored. A chat started in opcode has
+          // no saved record until its history has been loaded once, so find
+          // its project from the tab's path instead: without one the chat
+          // would open empty.
+          let storedData = SessionPersistenceService.loadSession(tab.sessionId);
+          // The folder holding the session's file wins over a saved record or
+          // the tab's path, which can name another chat's project.
+          const located = await api.locateSession(tab.sessionId).catch(() => null);
+          if (located && located.projectPath && storedData?.projectId !== located.projectId) {
+            storedData = {
+              ...(storedData ?? { sessionId: tab.sessionId, timestamp: Date.now() }),
+              projectId: located.projectId,
+              projectPath: located.projectPath,
+            };
+            SessionPersistenceService.saveSession(
+              storedData.sessionId,
+              storedData.projectId,
+              storedData.projectPath,
+              storedData.lastMessageCount,
+              storedData.scrollPosition
+            );
+          }
+          const projectId = storedData ? undefined : projectIdForPath(tab.initialProjectPath, currentPaths);
+          if (!storedData && projectId) {
+            storedData = {
+              sessionId: tab.sessionId,
+              projectId,
+              projectPath: currentPaths.get(projectId)!,
+              timestamp: Date.now(),
+            };
+          }
           if (storedData) {
             const projectPath = resolveRestoredProjectPath(
               storedData.projectPath,
@@ -106,23 +154,26 @@ export const TabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return tab;
       }));
       
-      setTabs(restoredTabs);
-      setActiveTabId(savedActiveTabId);
-    } else {
-      // Create default projects tab if no saved tabs
-      const defaultTab: Tab = {
-        id: generateTabId(),
-        type: 'projects',
-        title: 'Projects',
-        status: 'idle',
-        hasUnsavedChanges: false,
-        order: 0,
-        createdAt: new Date(),
-        updatedAt: new Date()
-      };
-      setTabs([defaultTab]);
-      setActiveTabId(defaultTab.id);
+      // Tabs saved by builds that named a tab after its whole Windows path
+      // (`C:\Users\me\repo`) get the folder name instead.
+      const namedTabs = restoredTabs.map((tab) =>
+        tab.type === 'chat' && /[\\/]/.test(tab.title)
+          ? { ...tab, title: projectNameFromPath(tab.initialProjectPath || tab.title, tab.title) }
+          : tab
+      );
+      // Builds that gave each page its own tab may have saved several; keep the
+      // chats and only the page that was in front.
+      const keptTabs = namedTabs
+        .filter((tab) => !isPageTab(tab) || tab.id === savedActiveTabId)
+        .map((tab, index) => ({ ...tab, order: index }));
+      setTabs(keptTabs);
+      setActiveTabId(
+        keptTabs.some((tab) => tab.id === savedActiveTabId) ? savedActiveTabId : keptTabs[0]?.id ?? null
+      );
     }
+    // With nothing saved the window opens on the welcome screen: no tab is
+    // created until the user opens a chat or a page.
+    isLoaded.current = true;
     };
     
     loadTabs();
@@ -130,8 +181,8 @@ export const TabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Save tabs to localStorage with debounce
   useEffect(() => {
-    // Don't save if not initialized
-    if (!isInitialized.current) return;
+    // Don't save until the saved tabs are loaded
+    if (!isLoaded.current) return;
     
     // Clear existing timeout
     if (saveTimeoutRef.current) {
@@ -153,7 +204,7 @@ export const TabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Save tabs immediately when window is about to close
   useEffect(() => {
     const handleBeforeUnload = () => {
-      if (isInitialized.current && tabs.length > 0) {
+      if (isLoaded.current) {
         TabPersistenceService.saveTabs(tabs, activeTabId);
       }
     };
@@ -163,7 +214,7 @@ export const TabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       // Save one final time when component unmounts
-      if (isInitialized.current && tabs.length > 0) {
+      if (isLoaded.current) {
         TabPersistenceService.saveTabs(tabs, activeTabId);
       }
     };
@@ -173,7 +224,7 @@ export const TabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return `tab-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
   };
 
-  const addTab = useCallback((tabData: Omit<Tab, 'id' | 'order' | 'createdAt' | 'updatedAt'>): string => {
+  const addTab = useCallback((tabData: Omit<Tab, 'id' | 'order' | 'createdAt' | 'updatedAt'>, activate = true): string => {
     if (tabs.length >= MAX_TABS) {
       throw new Error(`Maximum number of tabs (${MAX_TABS}) reached`);
     }
@@ -187,7 +238,7 @@ export const TabProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     setTabs(prevTabs => [...prevTabs, newTab]);
-    setActiveTabId(newTab.id);
+    if (activate) setActiveTabId(newTab.id);
     return newTab.id;
   }, [tabs.length]);
 

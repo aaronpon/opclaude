@@ -10,15 +10,41 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-/// Global state to track current Claude process
+use super::browser;
+use super::telegram::{self, LiveSessionState, LiveShared};
+use super::telegram_bridge::{self, Binding, TelegramMode};
+use super::telegram_bridge_core::Event as BridgeEvent;
+
+/// A running chat process.
+pub struct ChatProcess {
+    child: Child,
+    /// The session it was started to resume, if any.
+    started_for: Option<String>,
+    /// The session id from its `init` message, once seen.
+    session_id: Arc<std::sync::Mutex<Option<String>>>,
+    /// Set when a newer process for the same session replaced it, so its end
+    /// is not reported to the chat as the end of the new turn.
+    superseded: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ChatProcess {
+    fn is_for(&self, session_id: &str) -> bool {
+        self.started_for.as_deref() == Some(session_id)
+            || self.session_id.lock().unwrap().as_deref() == Some(session_id)
+    }
+}
+
+/// Every running chat process, by PID. Each chat has its own process, so
+/// chats run side by side; a process is only replaced by a newer one for the
+/// same session.
 pub struct ClaudeProcessState {
-    pub current_process: Arc<Mutex<Option<Child>>>,
+    pub processes: Arc<Mutex<std::collections::HashMap<u32, ChatProcess>>>,
 }
 
 impl Default for ClaudeProcessState {
     fn default() -> Self {
         Self {
-            current_process: Arc::new(Mutex::new(None)),
+            processes: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 }
@@ -564,6 +590,11 @@ fn create_command_with_env(program: &str) -> Command {
         }
     }
 
+    // Chat processes have piped stdio, so they need no console; without this
+    // flag Windows opens a console window for each one.
+    #[cfg(windows)]
+    tokio_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
     // Add NVM support if the program is in an NVM directory
     if program.contains("/.nvm/versions/node/") {
         if let Some(node_bin_dir) = std::path::Path::new(program).parent() {
@@ -905,6 +936,7 @@ pub async fn open_new_session(app: AppHandle, path: Option<String>) -> Result<St
     #[cfg(debug_assertions)]
     {
         let mut cmd = std::process::Command::new(claude_path);
+        crate::claude_binary::hide_console(&mut cmd);
 
         // If a path is provided, use it; otherwise use current directory
         if let Some(project_path) = path {
@@ -982,7 +1014,7 @@ pub async fn check_claude_version(app: AppHandle) -> Result<ClaudeVersionStatus,
 
     #[cfg(debug_assertions)]
     {
-        let output = std::process::Command::new(claude_path)
+        let output = crate::claude_binary::hide_console(&mut std::process::Command::new(claude_path))
             .arg("--version")
             .output();
 
@@ -1181,7 +1213,60 @@ pub async fn save_claude_md_file(file_path: String, content: String) -> Result<S
     Ok("File saved successfully".to_string())
 }
 
-/// Loads the JSONL history for a specific session
+/// Whether `name` can only name a file inside one folder: no separators, no
+/// `..`. Session ids and project ids come from the window, so they are
+/// checked before they are joined onto `~/.claude/projects`.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
+}
+
+/// The project folder under `projects_dir` that holds `<session_id>.jsonl`.
+/// Session ids are UUIDs, so a session's file is in one folder only; a chat
+/// whose saved project is wrong still finds its history this way.
+pub(crate) fn find_session_project(projects_dir: &std::path::Path, session_id: &str) -> Option<String> {
+    if !is_plain_name(session_id) {
+        return None;
+    }
+    let file_name = format!("{}.jsonl", session_id);
+    fs::read_dir(projects_dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().join(&file_name).is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .min()
+}
+
+/// The session file for `session_id`: in `project_id`'s folder when it is
+/// there, otherwise wherever it is under `projects_dir`.
+pub(crate) fn session_file(projects_dir: &std::path::Path, project_id: &str, session_id: &str) -> Option<PathBuf> {
+    if !is_plain_name(session_id) {
+        return None;
+    }
+    let file_name = format!("{}.jsonl", session_id);
+    if is_plain_name(project_id) {
+        let path = projects_dir.join(project_id).join(&file_name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let found = find_session_project(projects_dir, session_id)?;
+    Some(projects_dir.join(found).join(file_name))
+}
+
+/// Where a session lives: `{ projectId, projectPath }` for the project folder
+/// holding its file, or null when no project has it.
+#[tauri::command]
+pub async fn locate_session(session_id: String) -> Result<Option<serde_json::Value>, String> {
+    let projects_dir = get_claude_dir().map_err(|e| e.to_string())?.join("projects");
+    let Some(project_id) = find_session_project(&projects_dir, &session_id) else {
+        return Ok(None);
+    };
+    let project_path = resolve_project_path(&projects_dir.join(&project_id), &project_id);
+    Ok(Some(serde_json::json!({ "projectId": project_id, "projectPath": project_path })))
+}
+
+/// Loads the JSONL history for a specific session. A session saved under the
+/// wrong project is still found (see [`session_file`]).
 #[tauri::command]
 pub async fn load_session_history(
     session_id: String,
@@ -1194,14 +1279,8 @@ pub async fn load_session_history(
     );
 
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
-    let session_path = claude_dir
-        .join("projects")
-        .join(&project_id)
-        .join(format!("{}.jsonl", session_id));
-
-    if !session_path.exists() {
-        return Err(format!("Session file not found: {}", session_id));
-    }
+    let session_path = session_file(&claude_dir.join("projects"), &project_id, &session_id)
+        .ok_or_else(|| format!("Session file not found: {}", session_id))?;
 
     let file =
         fs::File::open(&session_path).map_err(|e| format!("Failed to open session file: {}", e))?;
@@ -1220,6 +1299,92 @@ pub async fn load_session_history(
     Ok(messages)
 }
 
+/// Flags shared by every prompt run: model, effort, streaming output and
+/// permissions. `default` is the "Default (recommended)" entry of Claude
+/// Code's own model list, so no `--model` is passed for it and Claude Code
+/// chooses. No effort means Claude Code's own default effort for the model.
+/// Permission modes opcode offers. It cannot show approval prompts, so the
+/// modes that ask (`manual`, `dontAsk`) are left out: in `-p` mode Claude Code
+/// refuses what it would have asked about.
+const PERMISSION_MODES: [&str; 4] = ["bypassPermissions", "auto", "acceptEdits", "plan"];
+
+fn session_flags(model: &str, effort: &Option<String>, permission_mode: &Option<String>) -> Vec<String> {
+    let mut args = Vec::new();
+    if !model.is_empty() && model != "default" {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    if let Some(level) = effort.as_deref().filter(|level| !level.is_empty()) {
+        args.push("--effort".to_string());
+        args.push(level.to_string());
+    }
+    args.extend(["--output-format", "stream-json", "--verbose"].map(String::from));
+    match permission_mode.as_deref().filter(|m| PERMISSION_MODES.contains(m)) {
+        None | Some("bypassPermissions") => args.push("--dangerously-skip-permissions".to_string()),
+        Some(mode) => args.extend(["--permission-mode".to_string(), mode.to_string()]),
+    }
+    args
+}
+
+/// Asks the installed Claude Code for its model list: the same entries its
+/// `/model` picker shows, each with the effort levels it supports. Only the
+/// stream-json `initialize` control request is sent, so no prompt runs and no
+/// usage is spent. The reply's `models` field was read from Claude Code 2.1.336.
+#[tauri::command]
+pub async fn get_claude_models(app: AppHandle) -> Result<serde_json::Value, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let claude_path = find_claude_binary(&app)?;
+    let mut cmd = create_command_with_env(&claude_path);
+    cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+        .args(telegram::plugin_settings_args(false))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    if let Some(home) = dirs::home_dir() {
+        cmd.current_dir(home);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start Claude Code: {}", e))?;
+    let mut stdin = child.stdin.take().ok_or("Claude Code has no stdin")?;
+    stdin
+        .write_all(b"{\"type\":\"control_request\",\"request_id\":\"opcode-models\",\"request\":{\"subtype\":\"initialize\"}}\n")
+        .await
+        .map_err(|e| format!("Failed to ask Claude Code for its models: {}", e))?;
+    let stdout = child.stdout.take().ok_or("Claude Code has no stdout")?;
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+
+    let read = async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if message["type"] != "control_response" {
+                continue;
+            }
+            let response = &message["response"];
+            let body = if response.get("response").is_some() { &response["response"] } else { response };
+            return Ok(body["models"].clone());
+        }
+        Err("Claude Code exited without listing its models".to_string())
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), read)
+        .await
+        .unwrap_or_else(|_| Err("Timed out asking Claude Code for its models".to_string()));
+    drop(stdin);
+    let _ = child.kill().await;
+    result
+}
+
+/// How a chat process starts its conversation.
+enum SessionStart {
+    New,
+    Continue,
+    Resume(String),
+}
+
 /// Execute a new interactive Claude Code session with streaming output
 #[tauri::command]
 pub async fn execute_claude_code(
@@ -1227,28 +1392,16 @@ pub async fn execute_claude_code(
     project_path: String,
     prompt: String,
     model: String,
+    effort: Option<String>,
+    permission_mode: Option<String>,
+    channel: Option<String>,
 ) -> Result<(), String> {
     log::info!(
         "Starting new Claude Code session in: {} with model: {}",
         project_path,
         model
     );
-
-    let claude_path = find_claude_binary(&app)?;
-
-    let args = vec![
-        "-p".to_string(),
-        prompt.clone(),
-        "--model".to_string(),
-        model.clone(),
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-        "--verbose".to_string(),
-        "--dangerously-skip-permissions".to_string(),
-    ];
-
-    let cmd = create_system_command(&claude_path, args, &project_path);
-    spawn_claude_process(app, cmd, prompt, model, project_path).await
+    run_session(app, project_path, SessionStart::New, prompt, model, effort, permission_mode, Origin::Window, channel).await
 }
 
 /// Continue an existing Claude Code conversation with streaming output
@@ -1258,29 +1411,16 @@ pub async fn continue_claude_code(
     project_path: String,
     prompt: String,
     model: String,
+    effort: Option<String>,
+    permission_mode: Option<String>,
+    channel: Option<String>,
 ) -> Result<(), String> {
     log::info!(
         "Continuing Claude Code conversation in: {} with model: {}",
         project_path,
         model
     );
-
-    let claude_path = find_claude_binary(&app)?;
-
-    let args = vec![
-        "-c".to_string(), // Continue flag
-        "-p".to_string(),
-        prompt.clone(),
-        "--model".to_string(),
-        model.clone(),
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-        "--verbose".to_string(),
-        "--dangerously-skip-permissions".to_string(),
-    ];
-
-    let cmd = create_system_command(&claude_path, args, &project_path);
-    spawn_claude_process(app, cmd, prompt, model, project_path).await
+    run_session(app, project_path, SessionStart::Continue, prompt, model, effort, permission_mode, Origin::Window, channel).await
 }
 
 /// Resume an existing Claude Code session by ID with streaming output
@@ -1291,6 +1431,9 @@ pub async fn resume_claude_code(
     session_id: String,
     prompt: String,
     model: String,
+    effort: Option<String>,
+    permission_mode: Option<String>,
+    channel: Option<String>,
 ) -> Result<(), String> {
     log::info!(
         "Resuming Claude Code session: {} in: {} with model: {}",
@@ -1298,24 +1441,162 @@ pub async fn resume_claude_code(
         project_path,
         model
     );
+    run_session(
+        app,
+        project_path,
+        SessionStart::Resume(session_id),
+        prompt,
+        model,
+        effort,
+        permission_mode,
+        Origin::Window,
+        channel,
+    )
+    .await
+}
+
+/// Where a prompt came from.
+#[derive(PartialEq, Clone, Copy)]
+enum Origin {
+    /// Typed in opcode's window.
+    Window,
+    /// A Telegram message the bridge hands over.
+    Bridge,
+}
+
+/// Hands a Telegram message to the connected chat (see `telegram_bridge.rs`).
+/// The chat is shown the message first, as the stream-json output does not
+/// repeat prompts; then it goes to the running process, or to a new one that
+/// resumes the session.
+pub async fn deliver_bridge_prompt(app: AppHandle, binding: Binding, prompt: String) -> Result<(), String> {
+    let line = serde_json::json!({
+        "type": "user",
+        "message": { "role": "user", "content": [{ "type": "text", "text": prompt }] },
+    })
+    .to_string();
+    let _ = app.emit(&format!("claude-output:{}", binding.session_id), &line);
+    let _ = app.emit("claude-output", &line);
+    let chat = serde_json::json!({
+        "sessionId": binding.session_id,
+        "projectPath": binding.project_path,
+    });
+    run_session(
+        app.clone(),
+        binding.project_path,
+        SessionStart::Resume(binding.session_id),
+        prompt,
+        binding.model,
+        binding.effort,
+        binding.permission_mode,
+        Origin::Bridge,
+        None,
+    )
+    .await?;
+    // Sent once the process runs, so a chat the window opens for it finds the
+    // process and follows the turn (see TabContent's `telegram-chat` handler).
+    let _ = app.emit("telegram-chat", chat);
+    Ok(())
+}
+
+/// Runs one prompt. With Telegram off it starts a `claude -p` process for the
+/// prompt alone. With Telegram on the chat's process stays running between
+/// prompts (see `telegram.rs`): a prompt for the session it already runs goes
+/// to its stdin, and any other prompt replaces it.
+async fn run_session(
+    app: AppHandle,
+    project_path: String,
+    start: SessionStart,
+    prompt: String,
+    model: String,
+    effort: Option<String>,
+    permission_mode: Option<String>,
+    origin: Origin,
+    channel: Option<String>,
+) -> Result<(), String> {
+    let mode = telegram_bridge::mode(&app);
+    let telegram = mode != TelegramMode::Off;
+    let chrome = browser::enabled(&app);
+    let local_turn = |app: &AppHandle| {
+        if origin == Origin::Window {
+            telegram_bridge::notify(app, BridgeEvent::LocalTurnStarted);
+        }
+    };
+    let live = app.state::<LiveSessionState>();
+    if telegram {
+        if let SessionStart::Resume(id) = &start {
+            if live.send_if_matches(id, &project_path, &model, &effort, &permission_mode, chrome, &prompt, channel.clone()).await {
+                local_turn(&app);
+                return Ok(());
+            }
+            telegram_bridge::bind(
+                &app,
+                Binding {
+                    project_path: project_path.clone(),
+                    session_id: id.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    permission_mode: permission_mode.clone(),
+                },
+            );
+        }
+    }
+    live.clear().await;
 
     let claude_path = find_claude_binary(&app)?;
+    let (mut args, started_for) = match &start {
+        SessionStart::New => (vec![], None),
+        SessionStart::Continue => (vec!["-c".to_string()], None),
+        SessionStart::Resume(id) => (vec!["--resume".to_string(), id.clone()], Some(id.clone())),
+    };
+    args.push("-p".to_string());
+    if telegram {
+        args.extend(["--input-format", "stream-json"].map(String::from));
+    } else {
+        args.push(prompt.clone());
+    }
+    args.extend(session_flags(&model, &effort, &permission_mode));
+    args.push(browser::chrome_flag(chrome).to_string());
+    args.extend(telegram::plugin_settings_args(mode == TelegramMode::Plugin));
 
-    let args = vec![
-        "--resume".to_string(),
-        session_id.clone(),
-        "-p".to_string(),
+    let mut cmd = create_system_command(&claude_path, args, &project_path);
+    if !telegram {
+        spawn_claude_process(app, cmd, prompt, model, project_path, started_for, RunChannel::Fixed(channel), None).await?;
+        return Ok(());
+    }
+
+    cmd.stdin(Stdio::piped());
+    let shared = LiveShared::new(&project_path, &model, &effort, &permission_mode);
+    {
+        let mut s = shared.lock().unwrap();
+        s.chrome = chrome;
+        s.channel = channel;
+    }
+    let (stdin, pid) = spawn_claude_process(
+        app.clone(),
+        cmd,
         prompt.clone(),
-        "--model".to_string(),
         model.clone(),
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-        "--verbose".to_string(),
-        "--dangerously-skip-permissions".to_string(),
-    ];
-
-    let cmd = create_system_command(&claude_path, args, &project_path);
-    spawn_claude_process(app, cmd, prompt, model, project_path).await
+        project_path.clone(),
+        started_for.clone(),
+        RunChannel::Live(shared.clone()),
+        Some(shared.clone()),
+    )
+    .await?;
+    let stdin = stdin.ok_or("Claude Code has no stdin")?;
+    live.start(
+        stdin,
+        pid,
+        project_path,
+        model,
+        effort,
+        started_for,
+        shared,
+        &prompt,
+        mode == TelegramMode::Plugin,
+    )
+    .await?;
+    local_turn(&app);
+    Ok(())
 }
 
 /// Cancel the currently running Claude Code execution
@@ -1367,12 +1648,20 @@ pub async fn cancel_claude_execution(
         }
     }
 
-    // Method 2: Try the legacy approach via ClaudeProcessState
+    // Method 2: the chat's process as opcode tracks it (the registry learns
+    // of a process only from its `init` message)
     if !killed {
         let claude_state = app.state::<ClaudeProcessState>();
-        let mut current_process = claude_state.current_process.lock().await;
+        let taken = match session_id.as_deref() {
+            Some(sid) => {
+                let mut processes = claude_state.processes.lock().await;
+                let pid = processes.iter().find(|(_, p)| p.is_for(sid)).map(|(pid, _)| *pid);
+                pid.and_then(|pid| processes.remove(&pid))
+            }
+            None => None,
+        };
 
-        if let Some(mut child) = current_process.take() {
+        if let Some(ChatProcess { mut child, .. }) = taken {
             // Try to get the PID before killing
             let pid = child.id();
             log::info!(
@@ -1396,7 +1685,7 @@ pub async fn cancel_claude_execution(
                     if let Some(pid) = pid {
                         log::info!("Attempting system kill as last resort for PID: {}", pid);
                         let kill_result = if cfg!(target_os = "windows") {
-                            std::process::Command::new("taskkill")
+                            crate::claude_binary::hide_console(&mut std::process::Command::new("taskkill"))
                                 .args(["/F", "/PID", &pid.to_string()])
                                 .output()
                         } else {
@@ -1423,7 +1712,7 @@ pub async fn cancel_claude_execution(
             }
             attempted_methods.push("claude_state");
         } else {
-            log::warn!("No active Claude process in ClaudeProcessState");
+            log::warn!("No running process found for this chat");
         }
     }
 
@@ -1491,6 +1780,31 @@ fn validate_project_dir(project_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The window prompt a chat process is answering. Each prompt a chat sends
+/// names a channel of its own, and the process's output, errors and
+/// completion are emitted on `claude-output:<channel>` (and `-error`,
+/// `-complete`) as well as on the session's channel. A chat listens there
+/// until it knows its session id, so it never takes another chat's output
+/// for its own while several chats run at once. A process kept running for
+/// Telegram answers several prompts, so its channel follows the latest one.
+#[derive(Clone)]
+enum RunChannel {
+    Fixed(Option<String>),
+    Live(Arc<std::sync::Mutex<LiveShared>>),
+}
+
+impl RunChannel {
+    fn emit<S: Serialize + Clone>(&self, app: &AppHandle, event: &str, payload: S) {
+        let channel = match self {
+            RunChannel::Fixed(c) => c.clone(),
+            RunChannel::Live(shared) => shared.lock().unwrap().channel.clone(),
+        };
+        if let Some(channel) = channel {
+            let _ = app.emit(&format!("{}:{}", event, channel), payload);
+        }
+    }
+}
+
 /// Helper function to spawn Claude process and handle streaming
 async fn spawn_claude_process(
     app: AppHandle,
@@ -1498,11 +1812,31 @@ async fn spawn_claude_process(
     prompt: String,
     model: String,
     project_path: String,
-) -> Result<(), String> {
+    started_for: Option<String>,
+    run_channel: RunChannel,
+    live: Option<Arc<std::sync::Mutex<LiveShared>>>,
+) -> Result<(Option<tokio::process::ChildStdin>, u32), String> {
     use std::sync::Mutex;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     validate_project_dir(&project_path)?;
+
+    // A process still running for the same session (one let go after its
+    // turn, waiting on background tasks) is replaced. Other chats' processes
+    // are left alone. Only claude.exe is ended: background jobs its tools
+    // started are not its children's job and keep running.
+    let claude_state = app.state::<ClaudeProcessState>();
+    if let Some(sid) = started_for.as_deref() {
+        let mut processes = claude_state.processes.lock().await;
+        let stale: Vec<u32> = processes.iter().filter(|(_, p)| p.is_for(sid)).map(|(pid, _)| *pid).collect();
+        for old in stale {
+            if let Some(mut p) = processes.remove(&old) {
+                log::warn!("Replacing Claude process {} still running for session {}", old, sid);
+                p.superseded.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = p.child.start_kill();
+            }
+        }
+    }
 
     // Spawn the process
     let mut child = cmd
@@ -1512,6 +1846,7 @@ async fn spawn_claude_process(
     // Get stdout and stderr
     let stdout = child.stdout.take().ok_or("Failed to get stdout")?;
     let stderr = child.stderr.take().ok_or("Failed to get stderr")?;
+    let stdin = child.stdin.take();
 
     // Get the child PID for logging
     let pid = child.id().unwrap_or(0);
@@ -1525,17 +1860,16 @@ async fn spawn_claude_process(
     let session_id_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let run_id_holder: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
 
-    // Store the child process in the global state (for backward compatibility)
-    let claude_state = app.state::<ClaudeProcessState>();
-    {
-        let mut current_process = claude_state.current_process.lock().await;
-        // If there's already a process running, kill it first
-        if let Some(mut existing_child) = current_process.take() {
-            log::warn!("Killing existing Claude process before starting new one");
-            let _ = existing_child.kill().await;
-        }
-        *current_process = Some(child);
-    }
+    let superseded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    claude_state.processes.lock().await.insert(
+        pid,
+        ChatProcess {
+            child,
+            started_for,
+            session_id: session_id_holder.clone(),
+            superseded: superseded.clone(),
+        },
+    );
 
     // Spawn tasks to read stdout and stderr
     let app_handle = app.clone();
@@ -1546,13 +1880,16 @@ async fn spawn_claude_process(
     let project_path_clone = project_path.clone();
     let prompt_clone = prompt.clone();
     let model_clone = model.clone();
+    let live_stdout = live.clone();
+    let run_out = run_channel.clone();
     let stdout_task = tokio::spawn(async move {
         let mut lines = stdout_reader.lines();
         while let Ok(Some(line)) = lines.next_line().await {
             log::debug!("Claude stdout: {}", line);
+            let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
 
             // Parse the line to check for init message with session ID
-            if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) {
+            if let Some(msg) = parsed.as_ref() {
                 if msg["type"] == "system" && msg["subtype"] == "init" {
                     if let Some(claude_session_id) = msg["session_id"].as_str() {
                         let mut session_id_guard = session_id_holder_clone.lock().unwrap();
@@ -1582,6 +1919,35 @@ async fn spawn_claude_process(
                 }
             }
 
+            // A process kept running for Telegram ends a turn with each
+            // `result`, not by exiting; its control replies stay in the backend.
+            let observed = match (live_stdout.as_ref(), parsed.as_ref()) {
+                (Some(shared), Some(msg)) => Some(telegram::observe(shared, msg)),
+                _ => None,
+            };
+            if let (Some(shared), Some(true)) =
+                (live_stdout.as_ref(), observed.as_ref().map(|o| o.channel_turn))
+            {
+                if let Ok(claude_dir) = get_claude_dir() {
+                    if let Some(entry) = telegram::channel_message_line(
+                        shared,
+                        &claude_dir.join("projects"),
+                        &project_path_clone,
+                    )
+                    .await
+                    {
+                        if let Some(ref session_id) = *session_id_holder_clone.lock().unwrap() {
+                            let _ = app_handle.emit(&format!("claude-output:{}", session_id), &entry);
+                        }
+                        run_out.emit(&app_handle, "claude-output", &entry);
+                        let _ = app_handle.emit("claude-output", &entry);
+                    }
+                }
+            }
+            if observed.as_ref().map_or(false, |o| !o.forward) {
+                continue;
+            }
+
             // Store live output in registry if we have a run_id
             if let Some(run_id) = *run_id_holder_clone.lock().unwrap() {
                 let _ = registry_clone.append_live_output(run_id, &line);
@@ -1592,11 +1958,44 @@ async fn spawn_claude_process(
                 let _ = app_handle.emit(&format!("claude-output:{}", session_id), &line);
             }
             // Also emit to the generic event for backward compatibility
+            run_out.emit(&app_handle, "claude-output", &line);
             let _ = app_handle.emit("claude-output", &line);
+
+            if let (Some(shared), Some(o)) = (live_stdout.as_ref(), observed.as_ref()) {
+                if o.init {
+                    let binding = {
+                        let s = shared.lock().unwrap();
+                        s.session_id.clone().map(|session_id| Binding {
+                            project_path: s.project_path.clone(),
+                            session_id,
+                            model: s.model.clone(),
+                            effort: s.effort.clone(),
+                            permission_mode: s.permission_mode.clone(),
+                        })
+                    };
+                    if let Some(binding) = binding {
+                        telegram_bridge::bind(&app_handle, binding);
+                    }
+                }
+            }
+            if let Some(o) = observed {
+                if let Some(success) = o.turn_done {
+                    if let Some(ref session_id) = *session_id_holder_clone.lock().unwrap() {
+                        let _ = app_handle.emit(&format!("claude-complete:{}", session_id), success);
+                    }
+                    run_out.emit(&app_handle, "claude-complete", success);
+                    let _ = app_handle.emit("claude-complete", success);
+                    telegram_bridge::notify(
+                        &app_handle,
+                        BridgeEvent::TurnDone { success, text: o.result_text, usage_limit: o.usage_limit },
+                    );
+                }
+            }
         }
     });
 
     let app_handle_stderr = app.clone();
+    let run_err = run_channel.clone();
     let session_id_holder_clone2 = session_id_holder.clone();
     let stderr_task = tokio::spawn(async move {
         let mut lines = stderr_reader.lines();
@@ -1607,13 +2006,15 @@ async fn spawn_claude_process(
                 let _ = app_handle_stderr.emit(&format!("claude-error:{}", session_id), &line);
             }
             // Also emit to the generic event for backward compatibility
+            run_err.emit(&app_handle_stderr, "claude-error", &line);
             let _ = app_handle_stderr.emit("claude-error", &line);
         }
     });
 
     // Wait for the process to complete
     let app_handle_wait = app.clone();
-    let claude_state_wait = claude_state.current_process.clone();
+    let run_wait = run_channel;
+    let claude_state_wait = claude_state.processes.clone();
     let session_id_holder_clone3 = session_id_holder.clone();
     let run_id_holder_clone2 = run_id_holder.clone();
     let registry_clone2 = registry.0.clone();
@@ -1621,9 +2022,39 @@ async fn spawn_claude_process(
         let _ = stdout_task.await;
         let _ = stderr_task.await;
 
-        // Get the child from the state to wait on it
-        let mut current_process = claude_state_wait.lock().await;
-        if let Some(mut child) = current_process.take() {
+        // The bridge hears about the exit of the chat process it uses; one that
+        // was replaced (and so let go of first) does not count.
+        if live.is_some()
+            && app_handle_wait.state::<LiveSessionState>().pid().await == Some(pid)
+        {
+            telegram_bridge::notify(&app_handle_wait, BridgeEvent::ProcessExited);
+        }
+
+        // Only report completion here if a turn was still open: a process
+        // kept running for Telegram reports each turn as its `result` arrives.
+        let turn_open = match live.as_ref() {
+            Some(shared) => {
+                let mut s = shared.lock().unwrap();
+                s.alive = false;
+                s.turn_open
+            }
+            None => true,
+        };
+
+        // Take this process's entry to wait on it. It is gone if the chat was
+        // cancelled or a newer process for the same session replaced it.
+        let entry = claude_state_wait.lock().await.remove(&pid);
+        if entry.is_none() {
+            if turn_open && !superseded.load(std::sync::atomic::Ordering::SeqCst) {
+                run_wait.emit(&app_handle_wait, "claude-complete", false);
+                if let Some(ref session_id) = *session_id_holder_clone3.lock().unwrap() {
+                    let _ = app_handle_wait.emit(&format!("claude-complete:{}", session_id), false);
+                }
+            }
+        } else if let Some(ChatProcess { mut child, .. }) = entry {
+            if !turn_open {
+                let _ = child.wait().await;
+            } else {
             match child.wait().await {
                 Ok(status) => {
                     log::info!("Claude process exited with status: {}", status);
@@ -1634,6 +2065,7 @@ async fn spawn_claude_process(
                             .emit(&format!("claude-complete:{}", session_id), status.success());
                     }
                     // Also emit to the generic event for backward compatibility
+                    run_wait.emit(&app_handle_wait, "claude-complete", status.success());
                     let _ = app_handle_wait.emit("claude-complete", status.success());
                 }
                 Err(e) => {
@@ -1645,21 +2077,30 @@ async fn spawn_claude_process(
                             app_handle_wait.emit(&format!("claude-complete:{}", session_id), false);
                     }
                     // Also emit to the generic event for backward compatibility
+                    run_wait.emit(&app_handle_wait, "claude-complete", false);
                     let _ = app_handle_wait.emit("claude-complete", false);
                 }
             }
+            }
+        }
+
+        // Tell the chat the process is gone, so it stops listing the
+        // background tasks only this process was tracking (lib/liveActivity.ts).
+        if !superseded.load(std::sync::atomic::Ordering::SeqCst) {
+            let exited = serde_json::json!({ "type": "system", "subtype": "opcode_process_exited" }).to_string();
+            if let Some(ref session_id) = *session_id_holder_clone3.lock().unwrap() {
+                let _ = app_handle_wait.emit(&format!("claude-output:{}", session_id), &exited);
+            }
+            run_wait.emit(&app_handle_wait, "claude-output", &exited);
         }
 
         // Unregister from ProcessRegistry if we have a run_id
         if let Some(run_id) = *run_id_holder_clone2.lock().unwrap() {
             let _ = registry_clone2.unregister_process(run_id);
         }
-
-        // Clear the process from state
-        *current_process = None;
     });
 
-    Ok(())
+    Ok((stdin, pid))
 }
 
 /// Lists files and directories in a given path
@@ -2488,6 +2929,7 @@ pub async fn validate_hook_command(command: String) -> Result<serde_json::Value,
 
     // Validate syntax without executing
     let mut cmd = std::process::Command::new("bash");
+    crate::claude_binary::hide_console(&mut cmd);
     cmd.arg("-n") // Syntax check only
         .arg("-c")
         .arg(&command);
@@ -3098,5 +3540,90 @@ mod tests {
         let start = Instant::now();
         let _ = get_project_path_from_sessions(&big);
         println!("BASELINE 1 project, ~100MB session: {:?}", start.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod session_flag_tests {
+    use super::session_flags;
+
+    #[test]
+    fn bypass_is_the_default_permission_mode() {
+        let flags = session_flags("default", &None, &None);
+        assert!(flags.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!flags.contains(&"--model".to_string()));
+        let flags = session_flags("opus", &None, &Some("bypassPermissions".to_string()));
+        assert!(flags.contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    #[test]
+    fn other_permission_modes_are_passed_on() {
+        let flags = session_flags("opus", &Some("high".to_string()), &Some("plan".to_string()));
+        assert!(flags.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(flags.windows(2).any(|w| w == ["--effort", "high"]));
+        assert!(!flags.contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    #[test]
+    fn unknown_modes_fall_back_to_bypass() {
+        // Modes that would ask for approval cannot work without a prompt in opcode.
+        let flags = session_flags("opus", &None, &Some("manual".to_string()));
+        assert!(flags.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!flags.contains(&"--permission-mode".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod session_lookup_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    const SESSION: &str = "8e782651-343e-4155-ba07-50c431e12c7f";
+
+    fn projects_with_session(folder: &str) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        for name in ["C--Users-me-job-hunt", "C--Users-me-vura-one-site"] {
+            fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        fs::write(dir.path().join(folder).join(format!("{}.jsonl", SESSION)), "{}\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_session_is_found_in_its_own_folder() {
+        let dir = projects_with_session("C--Users-me-vura-one-site");
+        assert_eq!(
+            find_session_project(dir.path(), SESSION).as_deref(),
+            Some("C--Users-me-vura-one-site")
+        );
+        assert_eq!(find_session_project(dir.path(), "00000000-0000-0000-0000-000000000000"), None);
+    }
+
+    #[test]
+    fn a_session_saved_under_the_wrong_project_still_loads() {
+        let dir = projects_with_session("C--Users-me-vura-one-site");
+        let expected = dir.path().join("C--Users-me-vura-one-site").join(format!("{}.jsonl", SESSION));
+        assert_eq!(session_file(dir.path(), "C--Users-me-job-hunt", SESSION), Some(expected.clone()));
+        assert_eq!(session_file(dir.path(), "C--Users-me-vura-one-site", SESSION), Some(expected.clone()));
+        assert_eq!(session_file(dir.path(), "", SESSION), Some(expected));
+    }
+
+    #[test]
+    fn a_missing_session_is_not_found() {
+        let dir = projects_with_session("C--Users-me-vura-one-site");
+        assert_eq!(session_file(dir.path(), "C--Users-me-job-hunt", "11111111-1111-1111-1111-111111111111"), None);
+    }
+
+    #[test]
+    fn ids_that_could_leave_the_projects_folder_are_refused() {
+        let dir = projects_with_session("C--Users-me-vura-one-site");
+        fs::write(dir.path().join("outside.jsonl"), "{}\n").unwrap();
+        for bad in ["../outside", "..\\outside", "a/b", "C:x", "..", ""] {
+            assert_eq!(find_session_project(dir.path(), bad), None, "{}", bad);
+            assert_eq!(session_file(dir.path(), "C--Users-me-job-hunt", bad), None, "{}", bad);
+        }
+        // A bad project id falls back to the search instead of being joined on
+        let expected = dir.path().join("C--Users-me-vura-one-site").join(format!("{}.jsonl", SESSION));
+        assert_eq!(session_file(dir.path(), "../..", SESSION), Some(expected));
     }
 }

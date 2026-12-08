@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
+import { projectNameFromPath } from "@/lib/projectPaths";
 import { motion, AnimatePresence } from "framer-motion";
 import { 
   ArrowLeft, 
@@ -716,7 +717,7 @@ export const AgentExecution: React.FC<AgentExecutionProps> = ({
               </div>
               {projectPath && (
                 <p className="text-caption text-muted-foreground">
-                  Working in: <span className="font-mono">{projectPath.split('/').pop() || projectPath}</span>
+                  Working in: <span className="font-mono">{projectNameFromPath(projectPath)}</span>
                 </p>
               )}
             </div>

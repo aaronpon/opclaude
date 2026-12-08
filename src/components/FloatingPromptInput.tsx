@@ -2,36 +2,41 @@ import React, { useState, useRef, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Send,
-  Maximize2,
   Minimize2,
-  ChevronUp,
   Sparkles,
   Zap,
   Square,
-  Brain,
-  Lightbulb,
-  Cpu,
-  Rocket,
-  
+  Gauge,
+  Check,
+  ShieldOff,
+  ShieldCheck,
+  Pencil,
+  ListChecks,
+  Plus,
+  ArrowUp,
 } from "lucide-react";
+import { CHAT_COLUMN } from "@/lib/chatLayout";
+import { modelDisplayName } from "@/lib/modelName";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Popover } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
 import { TooltipProvider, TooltipSimple, Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip-modern";
 import { FilePicker } from "./FilePicker";
-import { SlashCommandPicker } from "./SlashCommandPicker";
 import { ImagePreview } from "./ImagePreview";
-import { type FileEntry, type SlashCommand } from "@/lib/api";
+import { api, type ClaudeModelOption, type FileEntry } from "@/lib/api";
 import { isTauriRuntime } from "@/lib/apiAdapter";
 import { isAnyElementVisible } from "@/lib/domVisibility";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+
+/** One line of text: the box is one row tall until the prompt wraps. */
+const MIN_TEXTAREA_HEIGHT = 40;
 
 interface FloatingPromptInputProps {
   /**
    * Callback when prompt is sent
    */
-  onSend: (prompt: string, model: "sonnet" | "opus") => void;
+  onSend: (prompt: string, model: string, effort?: string, permissionMode?: string) => void;
   /**
    * Whether the input is loading
    */
@@ -43,7 +48,7 @@ interface FloatingPromptInputProps {
   /**
    * Default model to select
    */
-  defaultModel?: "sonnet" | "opus";
+  defaultModel?: string;
   /**
    * Project path for file picker
    */
@@ -60,82 +65,66 @@ interface FloatingPromptInputProps {
    * Extra menu items to display in the prompt bar
    */
   extraMenuItems?: React.ReactNode;
+  /**
+   * Shown in the row under the input, before the model and permission mode
+   */
+  footerInfo?: React.ReactNode;
+  /**
+   * Shown first in the row under the input, left of the extra menu items
+   */
+  footerStart?: React.ReactNode;
+  /**
+   * Shown directly above the input, in the same column (the prompt queue)
+   */
+  aboveInput?: React.ReactNode;
+  /**
+   * The model the chat last ran on, from Claude Code's `system:init`. With
+   * "Default" selected no --model is passed, and a resumed chat keeps the
+   * model it last used, so the label shows this one.
+   */
+  sessionModel?: string;
 }
 
 export interface FloatingPromptInputRef {
   addImage: (imagePath: string) => void;
+  /** Puts the cursor in the prompt box */
+  focus: () => void;
 }
 
 /**
- * Thinking mode type definition
+ * Effort level passed to Claude Code as `--effort`. "auto" passes nothing,
+ * so Claude Code uses its own default effort for the model.
  */
-type ThinkingMode = "auto" | "think" | "think_hard" | "think_harder" | "ultrathink";
+type ThinkingMode = string;
 
 /**
- * Thinking mode configuration
+ * Effort level configuration
  */
 type ThinkingModeConfig = {
   id: ThinkingMode;
   name: string;
   description: string;
-  level: number; // 0-4 for visual indicator
-  phrase?: string; // The phrase to append
+  level: number; // 0-5 for visual indicator
   icon: React.ReactNode;
   color: string;
   shortName: string;
 };
 
-const THINKING_MODES: ThinkingModeConfig[] = [
-  {
-    id: "auto",
-    name: "Auto",
-    description: "Let Claude decide",
-    level: 0,
-    icon: <Sparkles className="h-3.5 w-3.5" />,
-    color: "text-muted-foreground",
-    shortName: "A"
-  },
-  {
-    id: "think",
-    name: "Think",
-    description: "Basic reasoning",
-    level: 1,
-    phrase: "think",
-    icon: <Lightbulb className="h-3.5 w-3.5" />,
-    color: "text-primary",
-    shortName: "T"
-  },
-  {
-    id: "think_hard",
-    name: "Think Hard",
-    description: "Deeper analysis",
-    level: 2,
-    phrase: "think hard",
-    icon: <Brain className="h-3.5 w-3.5" />,
-    color: "text-primary",
-    shortName: "T+"
-  },
-  {
-    id: "think_harder",
-    name: "Think Harder",
-    description: "Extensive reasoning",
-    level: 3,
-    phrase: "think harder",
-    icon: <Cpu className="h-3.5 w-3.5" />,
-    color: "text-primary",
-    shortName: "T++"
-  },
-  {
-    id: "ultrathink",
-    name: "Ultrathink",
-    description: "Maximum computation",
-    level: 4,
-    phrase: "ultrathink",
-    icon: <Rocket className="h-3.5 w-3.5" />,
-    color: "text-primary",
-    shortName: "Ultra"
-  }
-];
+/** Claude Code's effort levels (`claude --help`: low, medium, high, xhigh, max) */
+const EFFORT_INFO: Record<string, Omit<ThinkingModeConfig, "id">> = {
+  auto: { name: "Default", description: "Claude Code's default effort for this model", level: 0, icon: <Sparkles className="h-3.5 w-3.5" />, color: "text-muted-foreground", shortName: "D" },
+  low: { name: "Low", description: "Fastest, least reasoning", level: 1, icon: <Gauge className="h-3.5 w-3.5" />, color: "text-primary", shortName: "L" },
+  medium: { name: "Medium", description: "Balanced speed and reasoning", level: 2, icon: <Gauge className="h-3.5 w-3.5" />, color: "text-primary", shortName: "M" },
+  high: { name: "High", description: "More reasoning for harder tasks", level: 3, icon: <Gauge className="h-3.5 w-3.5" />, color: "text-primary", shortName: "H" },
+  xhigh: { name: "Extra high", description: "Extended reasoning", level: 4, icon: <Gauge className="h-3.5 w-3.5" />, color: "text-primary", shortName: "XH" },
+  max: { name: "Max", description: "Maximum reasoning", level: 5, icon: <Gauge className="h-3.5 w-3.5" />, color: "text-primary", shortName: "Max" },
+};
+
+const ALL_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
+function effortConfig(id: string): ThinkingModeConfig {
+  return { id, ...(EFFORT_INFO[id] ?? { name: id, description: "", level: 3, icon: <Gauge className="h-3.5 w-3.5" />, color: "text-primary", shortName: id }) };
+}
 
 /**
  * ThinkingModeIndicator component - Shows visual indicator bars for thinking level
@@ -148,7 +137,7 @@ const ThinkingModeIndicator: React.FC<{ level: number; color?: string }> = ({ le
   
   return (
     <div className="flex items-center gap-0.5">
-      {[1, 2, 3, 4].map((i) => (
+      {[1, 2, 3, 4, 5].map((i) => (
         <div
           key={i}
           className={cn(
@@ -162,33 +151,102 @@ const ThinkingModeIndicator: React.FC<{ level: number; color?: string }> = ({ le
   );
 };
 
+/**
+ * Claude Code's `--permission-mode` choices that work without approval
+ * prompts, which opcode cannot show (`claude --help`, Claude Code 2.1.336).
+ */
+const PERMISSION_MODES = [
+  {
+    id: "bypassPermissions",
+    name: "Bypass permissions",
+    description: "Claude runs every tool without asking.",
+    icon: <ShieldOff className="h-3.5 w-3.5" />,
+  },
+  {
+    id: "auto",
+    name: "Auto",
+    description: "Claude Code's auto mode runs what it judges safe; anything it would ask about is refused.",
+    icon: <ShieldCheck className="h-3.5 w-3.5" />,
+  },
+  {
+    id: "acceptEdits",
+    name: "Accept edits",
+    description: "File edits run; other actions need an allow rule in your settings or are refused.",
+    icon: <Pencil className="h-3.5 w-3.5" />,
+  },
+  {
+    id: "plan",
+    name: "Plan mode",
+    description: "Claude reads and plans but changes nothing.",
+    icon: <ListChecks className="h-3.5 w-3.5" />,
+  },
+];
+
+/** A model's name without Claude Code's "(recommended)"-style note */
+function shortModelName(name: string): string {
+  return name.replace(/\s*\(.*\)\s*$/, "");
+}
+
+/**
+ * The label under the prompt. For "Default" it is the model Default runs,
+ * as the Claude app shows it: the model the chat last ran on when known,
+ * otherwise the one Claude Code names first in that option's description
+ * ("Opus 5.5 · Best for everyday, complex tasks").
+ */
+function modelLabel(model: { name: string; description?: string }, sessionModel?: string): string {
+  const short = shortModelName(model.name);
+  if (/^default$/i.test(short) && sessionModel) return modelDisplayName(sessionModel);
+  if (/^default$/i.test(short) && model.description?.includes(" · ")) {
+    return model.description.split(" · ")[0].trim() || short;
+  }
+  return short;
+}
+
 type Model = {
-  id: "sonnet" | "opus";
+  id: string;
   name: string;
   description: string;
   icon: React.ReactNode;
   shortName: string;
   color: string;
+  efforts: string[];
 };
 
-const MODELS: Model[] = [
-  {
-    id: "sonnet",
-    name: "Claude 4 Sonnet",
-    description: "Faster, efficient for most tasks",
+function toModel(option: ClaudeModelOption): Model {
+  return {
+    id: option.value,
+    name: option.displayName,
+    description: option.description ?? "",
     icon: <Zap className="h-3.5 w-3.5" />,
-    shortName: "S",
-    color: "text-primary"
-  },
-  {
-    id: "opus",
-    name: "Claude 4 Opus",
-    description: "More capable, better for complex tasks",
-    icon: <Zap className="h-3.5 w-3.5" />,
-    shortName: "O",
-    color: "text-primary"
+    shortName: option.value === "default" ? "D" : option.displayName.charAt(0).toUpperCase(),
+    color: option.overflow ? "text-muted-foreground" : "text-primary",
+    efforts: option.supportsEffort ? option.supportedEffortLevels ?? ALL_EFFORTS : [],
+  };
+}
+
+/** Shown until Claude Code answers with its own list */
+const FALLBACK_MODELS: Model[] = [
+  { value: "default", displayName: "Default (recommended)", supportsEffort: true },
+  { value: "opus", displayName: "Opus", supportsEffort: true },
+  { value: "sonnet", displayName: "Sonnet", supportsEffort: true },
+  { value: "haiku", displayName: "Haiku", supportsEffort: true },
+].map(toModel);
+
+/** Claude Code's model list, asked once per app run */
+let modelsRequest: Promise<Model[]> | null = null;
+function loadModels(): Promise<Model[]> {
+  if (!modelsRequest) {
+    modelsRequest = api
+      .getClaudeModels()
+      .then((options) => (Array.isArray(options) && options.length ? options.map(toModel) : FALLBACK_MODELS))
+      .catch((error) => {
+        console.error("Could not read Claude Code's model list:", error);
+        modelsRequest = null;
+        return FALLBACK_MODELS;
+      });
   }
-];
+  return modelsRequest;
+}
 
 /**
  * FloatingPromptInput component - Fixed position prompt input with model picker
@@ -206,24 +264,54 @@ const FloatingPromptInputInner = (
     onSend,
     isLoading = false,
     disabled = false,
-    defaultModel = "sonnet",
+    defaultModel = "default",
     projectPath,
     className,
     onCancel,
     extraMenuItems,
+    footerInfo,
+    footerStart,
+    aboveInput,
+    sessionModel,
   }: FloatingPromptInputProps,
   ref: React.Ref<FloatingPromptInputRef>,
 ) => {
   const [prompt, setPrompt] = useState("");
-  const [selectedModel, setSelectedModel] = useState<"sonnet" | "opus">(defaultModel);
-  const [selectedThinkingMode, setSelectedThinkingMode] = useState<ThinkingMode>("auto");
+  const [selectedModel, setSelectedModel] = useState<string>(() => localStorage.getItem("opcode.model") || defaultModel);
+  const [selectedThinkingMode, setSelectedThinkingMode] = useState<ThinkingMode>(() => localStorage.getItem("opcode.effort") || "auto");
+  const [models, setModels] = useState<Model[]>(FALLBACK_MODELS);
+  const [permissionMode, setPermissionMode] = useState<string>(() => {
+    const saved = localStorage.getItem("opcode.permissionMode");
+    return PERMISSION_MODES.some((m) => m.id === saved) ? saved! : "bypassPermissions";
+  });
+  const [permissionPickerOpen, setPermissionPickerOpen] = useState(false);
+  useEffect(() => {
+    localStorage.setItem("opcode.permissionMode", permissionMode);
+  }, [permissionMode]);
+  const selectedPermission = PERMISSION_MODES.find((m) => m.id === permissionMode) ?? PERMISSION_MODES[0];
+
+  useEffect(() => {
+    let alive = true;
+    loadModels().then((list) => alive && setModels(list));
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const thinkingModes: ThinkingModeConfig[] = React.useMemo(() => {
+    const model = models.find((m) => m.id === selectedModel) || models[0];
+    return ["auto", ...(model?.efforts ?? [])].map(effortConfig);
+  }, [models, selectedModel]);
+
+  useEffect(() => {
+    localStorage.setItem("opcode.model", selectedModel);
+    localStorage.setItem("opcode.effort", selectedThinkingMode);
+  }, [selectedModel, selectedThinkingMode]);
   const [isExpanded, setIsExpanded] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [thinkingModePickerOpen, setThinkingModePickerOpen] = useState(false);
   const [showFilePicker, setShowFilePicker] = useState(false);
   const [filePickerQuery, setFilePickerQuery] = useState("");
-  const [showSlashCommandPicker, setShowSlashCommandPicker] = useState(false);
-  const [slashCommandQuery, setSlashCommandQuery] = useState("");
   const [cursorPosition, setCursorPosition] = useState(0);
   const [embeddedImages, setEmbeddedImages] = useState<string[]>([]);
   const [dragActive, setDragActive] = useState(false);
@@ -231,7 +319,27 @@ const FloatingPromptInputInner = (
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const expandedTextareaRef = useRef<HTMLTextAreaElement>(null);
   const unlistenDragDropRef = useRef<(() => void) | null>(null);
-  const [textareaHeight, setTextareaHeight] = useState<number>(48);
+  const [textareaHeight, setTextareaHeight] = useState<number>(MIN_TEXTAREA_HEIGHT);
+
+  /**
+   * Sizes the box to its text: 40px (one line) to 240px (about 10 lines). An empty box
+   * stays one line; measuring the wrapped placeholder while the layout is
+   * still settling at a narrow width would otherwise open it at full height.
+   */
+  const fitTextarea = (value?: string) => {
+    const el = textareaRef.current;
+    if (!el || isExpanded) return;
+    const text = value ?? el.value;
+    if (!text) {
+      setTextareaHeight(MIN_TEXTAREA_HEIGHT);
+      el.style.height = `${MIN_TEXTAREA_HEIGHT}px`;
+      return;
+    }
+    el.style.height = "auto";
+    const newHeight = Math.min(Math.max(el.scrollHeight, MIN_TEXTAREA_HEIGHT), 240);
+    setTextareaHeight(newHeight);
+    el.style.height = `${newHeight}px`;
+  };
   const isIMEComposingRef = useRef(false);
 
   // Expose a method to add images programmatically
@@ -258,6 +366,9 @@ const FloatingPromptInputInner = (
 
           return newPrompt;
         });
+      },
+      focus: () => {
+        (isExpanded ? expandedTextareaRef.current : textareaRef.current)?.focus();
       }
     }),
     [isExpanded]
@@ -339,14 +450,23 @@ const FloatingPromptInputInner = (
     setEmbeddedImages(imagePaths);
     
     // Auto-resize on prompt change (handles paste, programmatic changes, etc.)
-    if (textareaRef.current && !isExpanded) {
-      textareaRef.current.style.height = 'auto';
-      const scrollHeight = textareaRef.current.scrollHeight;
-      const newHeight = Math.min(Math.max(scrollHeight, 48), 240);
-      setTextareaHeight(newHeight);
-      textareaRef.current.style.height = `${newHeight}px`;
-    }
+    fitTextarea();
   }, [prompt, projectPath, isExpanded]);
+
+  // Re-fit when the box changes width (window resize, sidebar open/closed)
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let lastWidth = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth !== lastWidth) {
+        lastWidth = el.clientWidth;
+        fitTextarea();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isExpanded]);
 
   // Set up Tauri drag-drop event listener
   useEffect(() => {
@@ -447,29 +567,10 @@ const FloatingPromptInputInner = (
     const newCursorPosition = e.target.selectionStart || 0;
     
     // Auto-resize textarea based on content
-    if (textareaRef.current && !isExpanded) {
-      // Reset height to auto to get the actual scrollHeight
-      textareaRef.current.style.height = 'auto';
-      const scrollHeight = textareaRef.current.scrollHeight;
-      // Set min height to 48px and max to 240px (about 10 lines)
-      const newHeight = Math.min(Math.max(scrollHeight, 48), 240);
-      setTextareaHeight(newHeight);
-      textareaRef.current.style.height = `${newHeight}px`;
-    }
+    fitTextarea(newValue);
 
-    // Check if / was just typed at the beginning of input or after whitespace
-    if (newValue.length > prompt.length && newValue[newCursorPosition - 1] === '/') {
-      // Check if it's at the start or after whitespace
-      const isStartOfCommand = newCursorPosition === 1 || 
-        (newCursorPosition > 1 && /\s/.test(newValue[newCursorPosition - 2]));
-      
-      if (isStartOfCommand) {
-        console.log('[FloatingPromptInput] / detected for slash command');
-        setShowSlashCommandPicker(true);
-        setSlashCommandQuery("");
-        setCursorPosition(newCursorPosition);
-      }
-    }
+    // Typing / opens no picker: a slash command is typed out in full and
+    // sent to Claude Code as it is, as in the terminal.
 
     // Check if @ was just typed
     if (projectPath?.trim() && newValue.length > prompt.length && newValue[newCursorPosition - 1] === '@') {
@@ -477,31 +578,6 @@ const FloatingPromptInputInner = (
       setShowFilePicker(true);
       setFilePickerQuery("");
       setCursorPosition(newCursorPosition);
-    }
-
-    // Check if we're typing after / (for slash command search)
-    if (showSlashCommandPicker && newCursorPosition >= cursorPosition) {
-      // Find the / position before cursor
-      let slashPosition = -1;
-      for (let i = newCursorPosition - 1; i >= 0; i--) {
-        if (newValue[i] === '/') {
-          slashPosition = i;
-          break;
-        }
-        // Stop if we hit whitespace (new word)
-        if (newValue[i] === ' ' || newValue[i] === '\n') {
-          break;
-        }
-      }
-
-      if (slashPosition !== -1) {
-        const query = newValue.substring(slashPosition + 1, newCursorPosition);
-        setSlashCommandQuery(query);
-      } else {
-        // / was removed or cursor moved away
-        setShowSlashCommandPicker(false);
-        setSlashCommandQuery("");
-      }
     }
 
     // Check if we're typing after @ (for search query)
@@ -585,70 +661,6 @@ const FloatingPromptInputInner = (
     }, 0);
   };
 
-  const handleSlashCommandSelect = (command: SlashCommand) => {
-    const textarea = isExpanded ? expandedTextareaRef.current : textareaRef.current;
-    if (!textarea) return;
-
-    // Find the / position before cursor
-    let slashPosition = -1;
-    for (let i = cursorPosition - 1; i >= 0; i--) {
-      if (prompt[i] === '/') {
-        slashPosition = i;
-        break;
-      }
-      // Stop if we hit whitespace (new word)
-      if (prompt[i] === ' ' || prompt[i] === '\n') {
-        break;
-      }
-    }
-
-    if (slashPosition === -1) {
-      console.error('[FloatingPromptInput] / position not found');
-      return;
-    }
-
-    // Simply insert the command syntax
-    const beforeSlash = prompt.substring(0, slashPosition);
-    const afterCursor = prompt.substring(cursorPosition);
-    
-    if (command.accepts_arguments) {
-      // Insert command with placeholder for arguments
-      const newPrompt = `${beforeSlash}${command.full_command} `;
-      setPrompt(newPrompt);
-      setShowSlashCommandPicker(false);
-      setSlashCommandQuery("");
-
-      // Focus and position cursor after the command
-      setTimeout(() => {
-        textarea.focus();
-        const newCursorPos = beforeSlash.length + command.full_command.length + 1;
-        textarea.setSelectionRange(newCursorPos, newCursorPos);
-      }, 0);
-    } else {
-      // Insert command and close picker
-      const newPrompt = `${beforeSlash}${command.full_command} ${afterCursor}`;
-      setPrompt(newPrompt);
-      setShowSlashCommandPicker(false);
-      setSlashCommandQuery("");
-
-      // Focus and position cursor after the command
-      setTimeout(() => {
-        textarea.focus();
-        const newCursorPos = beforeSlash.length + command.full_command.length + 1;
-        textarea.setSelectionRange(newCursorPos, newCursorPos);
-      }, 0);
-    }
-  };
-
-  const handleSlashCommandPickerClose = () => {
-    setShowSlashCommandPicker(false);
-    setSlashCommandQuery("");
-    // Return focus to textarea
-    setTimeout(() => {
-      const textarea = isExpanded ? expandedTextareaRef.current : textareaRef.current;
-      textarea?.focus();
-    }, 0);
-  };
 
   const handleCompositionStart = () => {
     isIMEComposingRef.current = true;
@@ -689,39 +701,49 @@ const FloatingPromptInputInner = (
     return false;
   };
 
+  // The + button: types an @ at the end and opens the file picker for it
+  const handleAddFiles = () => {
+    const next = prompt + (prompt === "" || /\s$/.test(prompt) ? "@" : " @");
+    setPrompt(next);
+    setCursorPosition(next.length);
+    setShowFilePicker(true);
+    setFilePickerQuery("");
+    setTimeout(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(next.length, next.length);
+    }, 0);
+  };
+
   const handleSend = () => {
     if (isIMEInteraction()) {
       return;
     }
 
     if (prompt.trim() && !disabled) {
-      let finalPrompt = prompt.trim();
+      const finalPrompt = prompt.trim();
 
-      // Append thinking phrase if not auto mode
-      const thinkingMode = THINKING_MODES.find(m => m.id === selectedThinkingMode);
-      if (thinkingMode && thinkingMode.phrase) {
-        finalPrompt = `${finalPrompt}.\n\n${thinkingMode.phrase}.`;
-      }
-
-      onSend(finalPrompt, selectedModel);
+      const effort = thinkingModes.some((m) => m.id === selectedThinkingMode) && selectedThinkingMode !== "auto"
+        ? selectedThinkingMode
+        : undefined;
+      onSend(finalPrompt, selectedModel, effort, permissionMode);
       setPrompt("");
       setEmbeddedImages([]);
-      setTextareaHeight(48); // Reset height after sending
+      setTextareaHeight(MIN_TEXTAREA_HEIGHT); // Reset height after sending
     }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    // Esc stops the running reply, as in Claude Code (pickers take Esc first)
+    if (e.key === 'Escape' && isLoading && !showFilePicker) {
+      e.preventDefault();
+      onCancel?.();
+      return;
+    }
+
     if (showFilePicker && e.key === 'Escape') {
       e.preventDefault();
       setShowFilePicker(false);
       setFilePickerQuery("");
-      return;
-    }
-
-    if (showSlashCommandPicker && e.key === 'Escape') {
-      e.preventDefault();
-      setShowSlashCommandPicker(false);
-      setSlashCommandQuery("");
       return;
     }
 
@@ -736,8 +758,7 @@ const FloatingPromptInputInner = (
       e.key === "Enter" &&
       !e.shiftKey &&
       !isExpanded &&
-      !showFilePicker &&
-      !showSlashCommandPicker
+      !showFilePicker
     ) {
       if (isIMEInteraction(e)) {
         return;
@@ -841,7 +862,8 @@ const FloatingPromptInputInner = (
     setPrompt(newPrompt.trim());
   };
 
-  const selectedModelData = MODELS.find(m => m.id === selectedModel) || MODELS[0];
+  const selectedModelData = models.find(m => m.id === selectedModel) || models[0];
+  const selectedEffort = thinkingModes.find((m) => m.id === selectedThinkingMode);
 
   return (
     <TooltipProvider>
@@ -928,7 +950,7 @@ const FloatingPromptInputInner = (
                       }
                       content={
                         <div className="w-[300px] p-1">
-                          {MODELS.map((model) => (
+                          {models.map((model) => (
                             <button
                               key={model.id}
                               onClick={() => {
@@ -964,7 +986,7 @@ const FloatingPromptInputInner = (
                   </div>
 
                   <div className="flex items-center gap-2">
-                    <span className="text-xs text-muted-foreground">Thinking:</span>
+                    <span className="text-xs text-muted-foreground">Effort:</span>
                     <Popover
                       trigger={
                         <Tooltip>
@@ -975,23 +997,23 @@ const FloatingPromptInputInner = (
                                 onClick={() => setThinkingModePickerOpen(!thinkingModePickerOpen)}
                                 className="gap-2"
                               >
-                                <span className={THINKING_MODES.find(m => m.id === selectedThinkingMode)?.color}>
-                                  {THINKING_MODES.find(m => m.id === selectedThinkingMode)?.icon}
+                                <span className={thinkingModes.find(m => m.id === selectedThinkingMode)?.color}>
+                                  {thinkingModes.find(m => m.id === selectedThinkingMode)?.icon}
                                 </span>
                                 <ThinkingModeIndicator 
-                                  level={THINKING_MODES.find(m => m.id === selectedThinkingMode)?.level || 0} 
+                                  level={thinkingModes.find(m => m.id === selectedThinkingMode)?.level || 0} 
                                 />
                               </Button>
                             </TooltipTrigger>
                             <TooltipContent>
-                              <p className="font-medium">{THINKING_MODES.find(m => m.id === selectedThinkingMode)?.name || "Auto"}</p>
-                              <p className="text-xs text-muted-foreground">{THINKING_MODES.find(m => m.id === selectedThinkingMode)?.description}</p>
+                              <p className="font-medium">{thinkingModes.find(m => m.id === selectedThinkingMode)?.name || "Auto"}</p>
+                              <p className="text-xs text-muted-foreground">{thinkingModes.find(m => m.id === selectedThinkingMode)?.description}</p>
                             </TooltipContent>
                           </Tooltip>
                       }
                       content={
                         <div className="w-[280px] p-1">
-                          {THINKING_MODES.map((mode) => (
+                          {thinkingModes.map((mode) => (
                             <button
                               key={mode.id}
                               onClick={() => {
@@ -1056,7 +1078,7 @@ const FloatingPromptInputInner = (
       {/* Fixed Position Input Bar */}
       <div
         className={cn(
-          "fixed bottom-0 left-0 right-0 z-40 bg-background/95 backdrop-blur-sm border-t border-border shadow-lg",
+          "fixed bottom-7 left-[var(--sidebar-w,0px)] right-0 z-40 bg-background px-4",
           dragActive && "ring-2 ring-primary ring-offset-2",
           className
         )}
@@ -1065,7 +1087,11 @@ const FloatingPromptInputInner = (
         onDragOver={handleDrag}
         onDrop={handleDrop}
       >
-        <div className="container mx-auto">
+        {/* Messages fade out above the prompt instead of being cut off */}
+        <div className="pointer-events-none absolute inset-x-0 -top-8 h-8 bg-gradient-to-t from-background to-transparent" />
+        <div className={cn(CHAT_COLUMN, "mx-auto")}>
+          {aboveInput}
+
           {/* Image previews */}
           {embeddedImages.length > 0 && (
             <ImagePreview
@@ -1075,215 +1101,63 @@ const FloatingPromptInputInner = (
             />
           )}
 
-          <div className="p-3">
-            <div className="flex items-end gap-2">
-              {/* Model & Thinking Mode Selectors - Left side, fixed at bottom */}
-              <div className="flex items-center gap-1 shrink-0 mb-1">
-                <Popover
-                  trigger={
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <motion.div
-                          whileTap={{ scale: 0.97 }}
-                            transition={{ duration: 0.15 }}
-                          >
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              disabled={disabled}
-                              className="h-9 px-2 hover:bg-accent/50 gap-1"
-                            >
-                              <span className={selectedModelData.color}>
-                                {selectedModelData.icon}
-                              </span>
-                              <span className="text-[10px] font-bold opacity-70">
-                                {selectedModelData.shortName}
-                              </span>
-                              <ChevronUp className="h-3 w-3 ml-0.5 opacity-50" />
-                            </Button>
-                          </motion.div>
-                        </TooltipTrigger>
-                        <TooltipContent side="top">
-                          <p className="text-xs font-medium">{selectedModelData.name}</p>
-                          <p className="text-xs text-muted-foreground">{selectedModelData.description}</p>
-                        </TooltipContent>
-                      </Tooltip>
-                  }
-                content={
-                  <div className="w-[300px] p-1">
-                    {MODELS.map((model) => (
-                      <button
-                        key={model.id}
-                        onClick={() => {
-                          setSelectedModel(model.id);
-                          setModelPickerOpen(false);
-                        }}
-                        className={cn(
-                          "w-full flex items-start gap-3 p-3 rounded-md transition-colors text-left",
-                          "hover:bg-accent",
-                          selectedModel === model.id && "bg-accent"
-                        )}
-                      >
-                        <div className="mt-0.5">
-                          <span className={model.color}>
-                            {model.icon}
-                          </span>
-                        </div>
-                        <div className="flex-1 space-y-1">
-                          <div className="font-medium text-sm">{model.name}</div>
-                          <div className="text-xs text-muted-foreground">
-                            {model.description}
-                          </div>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                }
-                open={modelPickerOpen}
-                onOpenChange={setModelPickerOpen}
-                align="start"
-                side="top"
+          <div className="pt-2 pb-2">
+            {/* The prompt in one rounded box, as in the Claude app: add files on
+                the left, send on the right once there is something to send */}
+            <div
+              className={cn(
+                "relative flex items-end gap-1 rounded-xl border border-input bg-card pl-1.5 pr-1.5 transition-colors focus-within:border-ring",
+                dragActive && "border-primary"
+              )}
+            >
+              <TooltipSimple content="Add files (@)" side="top">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={handleAddFiles}
+                  disabled={disabled || !projectPath?.trim()}
+                  className="h-7 w-7 mb-[6px] flex-shrink-0 text-muted-foreground hover:text-foreground hover:bg-accent/60"
+                  aria-label="Add files"
+                >
+                  <Plus className="h-4 w-4" />
+                </Button>
+              </TooltipSimple>
+
+              <Textarea
+                ref={textareaRef}
+                value={prompt}
+                onChange={handleTextChange}
+                onKeyDown={handleKeyDown}
+                onCompositionStart={handleCompositionStart}
+                onCompositionEnd={handleCompositionEnd}
+                onPaste={handlePaste}
+                placeholder={dragActive ? "Drop images here..." : disabled && !projectPath ? "Choose a folder below to start this chat" : "Type / for commands, @ for files"}
+                disabled={disabled}
+                rows={1}
+                className={cn(
+                  "flex-1 min-h-0 resize-none border-0 bg-transparent shadow-none px-1.5 py-[9px] text-sm leading-[22px] focus-visible:ring-0 focus-visible:ring-offset-0",
+                  textareaHeight >= 240 && "overflow-y-auto scrollbar-thin"
+                )}
+                style={{
+                  height: `${textareaHeight}px`,
+                  overflowY: textareaHeight >= 240 ? 'auto' : 'hidden'
+                }}
               />
 
-                <Popover
-                  trigger={
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <motion.div
-                          whileTap={{ scale: 0.97 }}
-                            transition={{ duration: 0.15 }}
-                          >
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              disabled={disabled}
-                              className="h-9 px-2 hover:bg-accent/50 gap-1"
-                            >
-                              <span className={THINKING_MODES.find(m => m.id === selectedThinkingMode)?.color}>
-                                {THINKING_MODES.find(m => m.id === selectedThinkingMode)?.icon}
-                              </span>
-                              <span className="text-[10px] font-semibold opacity-70">
-                                {THINKING_MODES.find(m => m.id === selectedThinkingMode)?.shortName}
-                              </span>
-                              <ChevronUp className="h-3 w-3 ml-0.5 opacity-50" />
-                            </Button>
-                          </motion.div>
-                        </TooltipTrigger>
-                        <TooltipContent side="top">
-                          <p className="text-xs font-medium">Thinking: {THINKING_MODES.find(m => m.id === selectedThinkingMode)?.name || "Auto"}</p>
-                          <p className="text-xs text-muted-foreground">{THINKING_MODES.find(m => m.id === selectedThinkingMode)?.description}</p>
-                        </TooltipContent>
-                      </Tooltip>
-                  }
-                content={
-                  <div className="w-[280px] p-1">
-                    {THINKING_MODES.map((mode) => (
-                      <button
-                        key={mode.id}
-                        onClick={() => {
-                          setSelectedThinkingMode(mode.id);
-                          setThinkingModePickerOpen(false);
-                        }}
-                        className={cn(
-                          "w-full flex items-start gap-3 p-3 rounded-md transition-colors text-left",
-                          "hover:bg-accent",
-                          selectedThinkingMode === mode.id && "bg-accent"
-                        )}
-                      >
-                        <span className={cn("mt-0.5", mode.color)}>
-                          {mode.icon}
-                        </span>
-                        <div className="flex-1 space-y-1">
-                          <div className="font-medium text-sm">
-                            {mode.name}
-                          </div>
-                          <div className="text-xs text-muted-foreground">
-                            {mode.description}
-                          </div>
-                        </div>
-                        <ThinkingModeIndicator level={mode.level} />
-                      </button>
-                    ))}
-                  </div>
-                }
-                open={thinkingModePickerOpen}
-                onOpenChange={setThinkingModePickerOpen}
-                align="start"
-                side="top"
-              />
-
-              </div>
-
-              {/* Prompt Input - Center */}
-              <div className="flex-1 relative">
-                <Textarea
-                  ref={textareaRef}
-                  value={prompt}
-                  onChange={handleTextChange}
-                  onKeyDown={handleKeyDown}
-                  onCompositionStart={handleCompositionStart}
-                  onCompositionEnd={handleCompositionEnd}
-                  onPaste={handlePaste}
-                  placeholder={
-                    dragActive
-                      ? "Drop images here..."
-                      : "Message Claude (@ for files, / for commands)..."
-                  }
-                  disabled={disabled}
-                  className={cn(
-                    "resize-none pr-20 pl-3 py-2.5 transition-all duration-150",
-                    dragActive && "border-primary",
-                    textareaHeight >= 240 && "overflow-y-auto scrollbar-thin"
-                  )}
-                  style={{
-                    height: `${textareaHeight}px`,
-                    overflowY: textareaHeight >= 240 ? 'auto' : 'hidden'
-                  }}
-                />
-
-                {/* Action buttons inside input - fixed at bottom right */}
-                <div className="absolute right-1.5 bottom-1.5 flex items-center gap-0.5">
-                  <TooltipSimple content="Expand (Ctrl+Shift+E)" side="top">
-                    <motion.div
-                      whileTap={{ scale: 0.97 }}
-                      transition={{ duration: 0.15 }}
-                    >
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        onClick={() => setIsExpanded(true)}
-                        disabled={disabled}
-                        className="h-8 w-8 hover:bg-accent/50 transition-colors"
-                      >
-                        <Maximize2 className="h-3.5 w-3.5" />
-                      </Button>
-                    </motion.div>
-                  </TooltipSimple>
-
-                  <TooltipSimple content={isLoading ? "Stop generation" : "Send message (Enter)"} side="top">
-                    <motion.div
-                      whileTap={{ scale: 0.97 }}
-                      transition={{ duration: 0.15 }}
-                    >
-                      <Button
-                        onClick={isLoading ? onCancel : handleSend}
-                        disabled={isLoading ? false : (!prompt.trim() || disabled)}
-                        variant={isLoading ? "destructive" : prompt.trim() ? "default" : "ghost"}
-                        size="icon"
-                        className={cn(
-                          "h-8 w-8 transition-all",
-                          prompt.trim() && !isLoading && "shadow-sm"
-                        )}
-                      >
-                        {isLoading ? (
-                          <Square className="h-4 w-4" />
-                        ) : (
-                          <Send className="h-4 w-4" />
-                        )}
-                      </Button>
-                    </motion.div>
-                  </TooltipSimple>
-                </div>
+              {(isLoading || prompt.trim()) && (
+                <TooltipSimple content={isLoading ? "Stop generation" : "Send message (Enter)"} side="top">
+                  <Button
+                    onClick={isLoading ? onCancel : handleSend}
+                    disabled={isLoading ? false : (!prompt.trim() || disabled)}
+                    variant={isLoading ? "secondary" : "default"}
+                    size="icon"
+                    className="h-7 w-7 mb-[6px] flex-shrink-0 rounded-lg"
+                    aria-label={isLoading ? "Stop" : "Send"}
+                  >
+                    {isLoading ? <Square className="h-3.5 w-3.5" /> : <ArrowUp className="h-4 w-4" />}
+                  </Button>
+                </TooltipSimple>
+              )}
 
                 {/* File Picker */}
                 <AnimatePresence>
@@ -1297,25 +1171,127 @@ const FloatingPromptInputInner = (
                   )}
                 </AnimatePresence>
 
-                {/* Slash Command Picker */}
-                <AnimatePresence>
-                  {showSlashCommandPicker && (
-                    <SlashCommandPicker
-                      projectPath={projectPath}
-                      onSelect={handleSlashCommandSelect}
-                      onClose={handleSlashCommandPickerClose}
-                      initialQuery={slashCommandQuery}
-                    />
-                  )}
-                </AnimatePresence>
-              </div>
+            </div>
 
-              {/* Extra menu items - Right side, fixed at bottom */}
-              {extraMenuItems && (
-                <div className="flex items-center gap-0.5 shrink-0 mb-1">
+            {/* Under the box, right-aligned with it: model, effort and permission mode */}
+            <div className="flex items-center justify-between gap-2 h-7 mt-1 text-xs text-muted-foreground">
+              <div className="flex items-center gap-0.5 min-w-0">
+                {footerStart}
+                <div className="flex items-center gap-0.5 [&_button]:h-6 [&_button]:w-6">
                   {extraMenuItems}
                 </div>
-              )}
+              </div>
+              <div className="flex items-center gap-1">
+                {footerInfo}
+                <Popover
+                  trigger={
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      title={selectedModelData.description}
+                      className="h-6 px-1.5 rounded-md flex items-center gap-1.5 hover:bg-accent/60 hover:text-foreground disabled:opacity-50"
+                    >
+                      <span className="text-foreground/90">{modelLabel(selectedModelData, sessionModel)}</span>
+                      {selectedEffort && selectedEffort.id !== "auto" && <span>{selectedEffort.name}</span>}
+                    </button>
+                  }
+                      content={
+                        <div className="w-[300px] p-1">
+                          <div className="px-3 pt-1.5 pb-1 text-xs text-muted-foreground">Model</div>
+                          <div className="max-h-[min(50vh,360px)] overflow-y-auto scrollbar-thin">
+                          {models.map((model) => (
+                            <button
+                              key={model.id}
+                              onClick={() => setSelectedModel(model.id)}
+                              className={cn(
+                                "w-full flex items-start gap-3 px-3 py-2 rounded-md text-left hover:bg-accent",
+                                selectedModel === model.id && "bg-accent"
+                              )}
+                            >
+                              <div className="flex-1 space-y-0.5">
+                                <div className="text-sm">{model.name}</div>
+                                {model.description && (
+                                  <div className="text-xs text-muted-foreground">{model.description}</div>
+                                )}
+                              </div>
+                              {selectedModel === model.id && <Check className="h-4 w-4 mt-0.5" />}
+                            </button>
+                          ))}
+                          </div>
+                          {thinkingModes.length > 1 && (
+                            <>
+                              <div className="my-1 border-t border-border" />
+                              <div className="px-3 pt-1 pb-1.5 text-xs text-muted-foreground">Effort</div>
+                              <div className="flex flex-wrap gap-1 px-2 pb-2">
+                                {thinkingModes.map((mode) => (
+                                  <button
+                                    key={mode.id}
+                                    title={mode.description}
+                                    onClick={() => setSelectedThinkingMode(mode.id)}
+                                    className={cn(
+                                      "h-7 px-2.5 rounded-md text-xs border",
+                                      selectedThinkingMode === mode.id
+                                        ? "border-primary text-foreground bg-primary/10"
+                                        : "border-border text-muted-foreground hover:bg-accent hover:text-foreground"
+                                    )}
+                                  >
+                                    {mode.name}
+                                  </button>
+                                ))}
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      }
+                  open={modelPickerOpen}
+                  onOpenChange={setModelPickerOpen}
+                  align="end"
+                  side="top"
+                />
+                <Popover
+                  trigger={
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      title={selectedPermission.description}
+                      className={cn(
+                        "h-6 px-1.5 rounded-md hover:bg-accent/60 disabled:opacity-50",
+                        permissionMode === "bypassPermissions" ? "text-foreground/90" : "hover:text-foreground"
+                      )}
+                    >
+                      {selectedPermission.name}
+                    </button>
+                  }
+                    content={
+                      <div className="w-[300px] p-1">
+                        {PERMISSION_MODES.map((mode) => (
+                          <button
+                            key={mode.id}
+                            onClick={() => {
+                              setPermissionMode(mode.id);
+                              setPermissionPickerOpen(false);
+                            }}
+                            className={cn(
+                              "w-full flex items-start gap-3 px-3 py-2 rounded-md text-left hover:bg-accent",
+                              permissionMode === mode.id && "bg-accent"
+                            )}
+                          >
+                            <span className="mt-0.5 text-muted-foreground">{mode.icon}</span>
+                            <div className="flex-1 space-y-0.5">
+                              <div className="text-sm">{mode.name}</div>
+                              <div className="text-xs text-muted-foreground">{mode.description}</div>
+                            </div>
+                            {permissionMode === mode.id && <Check className="h-4 w-4 mt-0.5" />}
+                          </button>
+                        ))}
+                      </div>
+                    }
+                  open={permissionPickerOpen}
+                  onOpenChange={setPermissionPickerOpen}
+                  align="end"
+                  side="top"
+                />
+              </div>
             </div>
           </div>
         </div>

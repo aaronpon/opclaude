@@ -199,6 +199,21 @@ fn find_markdown_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
 /// Create default/built-in slash commands
 fn create_default_commands() -> Vec<SlashCommand> {
     vec![
+        // Handled by opcode itself: the chat starts over as a new session
+        SlashCommand {
+            id: "default-clear".to_string(),
+            name: "clear".to_string(),
+            full_command: "/clear".to_string(),
+            scope: "default".to_string(),
+            namespace: None,
+            file_path: "".to_string(),
+            content: "Clear the chat and start a new conversation".to_string(),
+            description: Some("Clear the chat and start a new conversation".to_string()),
+            allowed_tools: vec![],
+            has_bash_commands: false,
+            has_file_references: false,
+            accepts_arguments: false,
+        },
         SlashCommand {
             id: "default-add-dir".to_string(),
             name: "add-dir".to_string(),

@@ -13,6 +13,7 @@ interface SerializedTab {
   id: string;
   type: Tab['type'];
   title: string;
+  summary?: string;
   sessionId?: string;
   agentRunId?: string;
   claudeFileId?: string;
@@ -57,9 +58,6 @@ export class TabPersistenceService {
     try {
       // Filter out tabs that shouldn't be persisted
       const persistableTabs = tabs.filter(tab => {
-        // Don't persist tabs with running status (they're likely stale)
-        if (tab.status === 'running') return false;
-        
         // Don't persist create/import agent tabs (they're temporary)
         if (tab.type === 'create-agent' || tab.type === 'import-agent') return false;
         
@@ -71,6 +69,7 @@ export class TabPersistenceService {
         id: tab.id,
         type: tab.type,
         title: tab.title,
+        summary: tab.summary,
         sessionId: tab.sessionId,
         agentRunId: tab.agentRunId,
         claudeFileId: tab.claudeFileId,
