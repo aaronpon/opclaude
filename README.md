@@ -34,10 +34,13 @@ The builds aren't code-signed. On Windows, SmartScreen asks you to confirm: choo
 - **Continue after usage limits.** When a reply stops on a usage limit, opclaude switches to an account with room and carries on. If no account has room, it waits for the limit to reset and continues then. You can always choose **Continue now** or **Cancel**.
 - **Remote Control.** Each open chat's project gets a `claude remote-control` session, so you can pick it up from your phone.
 - **Telegram.** You can message a Telegram bot to talk to your current chat. The bot also understands `/status`, `/accounts`, `/switch` and `/stop`.
+- **Run suggested commands.** Shell code blocks in Claude's replies, and the `! command` lines Claude asks you to type, get a **Run** button. The command runs in the chat's folder without opening a terminal. Its output appears under the block, and you can type input for it, stop it, or add the result to your prompt. A second button opens it in a real terminal window, for programs that need one.
 - **Links open in your browser.** Clicking a link never takes over the app window.
 - **Inherited from opcode.** Projects and session history, agents, MCP servers, CLAUDE.md editing, a usage dashboard and checkpoints.
 
 ![Claude working on a task](docs/screenshots/working.png)
+
+![Running a suggested command](docs/screenshots/run.png)
 
 ![Settings](docs/screenshots/settings.png)
 

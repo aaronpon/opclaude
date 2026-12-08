@@ -1190,6 +1190,26 @@ export const api = {
     return apiCall<AutoSwitchSettings>("autoswitch_save_settings", { threshold, weeklyThreshold, strategy });
   },
 
+  /** Runs a command from a chat reply in `cwd`; output arrives on `user-command:<runId>` (commands/user_command.rs) */
+  async userCommandStart(runId: string, command: string, cwd: string, shell: string): Promise<void> {
+    return apiCall<void>("user_command_start", { runId, command, cwd, shell });
+  },
+
+  /** Sends a line of input to a running command */
+  async userCommandInput(runId: string, text: string): Promise<void> {
+    return apiCall<void>("user_command_input", { runId, text });
+  },
+
+  /** Stops a running command and what it started */
+  async userCommandStop(runId: string): Promise<void> {
+    return apiCall<void>("user_command_stop", { runId });
+  },
+
+  /** Opens the command in a terminal window of its own */
+  async userCommandOpenTerminal(command: string, cwd: string, shell: string): Promise<void> {
+    return apiCall<void>("user_command_open_terminal", { command, cwd, shell });
+  },
+
   /** `cswap switch --strategy best`: `switched` false when no account is better */
   async cswapSwitchBest(): Promise<Record<string, any>> {
     return apiCall<Record<string, any>>("cswap_switch_best");

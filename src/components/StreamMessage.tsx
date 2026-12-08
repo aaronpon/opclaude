@@ -7,6 +7,8 @@ import { cn } from "@/lib/utils";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
+import { RunInline, RunnableBlock } from "@/components/RunnableCommand";
+import { commandFromBlock, inlineBangCommand, runnableShell } from "@/lib/runnableCommand";
 import { getClaudeSyntaxTheme } from "@/lib/claudeSyntaxTheme";
 import { useTheme } from "@/hooks";
 import type { ClaudeStreamMessage } from "./AgentExecution";
@@ -227,20 +229,32 @@ const StreamMessageComponent: React.FC<StreamMessageProps> = ({ message, classNa
                           components={{
                             code({ node, inline, className, children, ...props }: any) {
                               const match = /language-(\w+)/.exec(className || '');
-                              return !inline && match ? (
-                                <SyntaxHighlighter
-                                  style={syntaxTheme}
-                                  language={match[1]}
-                                  PreTag="div"
-                                  {...props}
-                                >
-                                  {String(children).replace(/\n$/, '')}
-                                </SyntaxHighlighter>
-                              ) : (
+                              const text = String(children).replace(/\n$/, '');
+                              if (!inline && match) {
+                                const block = (
+                                  <SyntaxHighlighter
+                                    style={syntaxTheme}
+                                    language={match[1]}
+                                    PreTag="div"
+                                    {...props}
+                                  >
+                                    {text}
+                                  </SyntaxHighlighter>
+                                );
+                                // Shell blocks get a Run button (RunnableCommand.tsx)
+                                const shell = runnableShell(match[1]);
+                                return shell ? (
+                                  <RunnableBlock command={commandFromBlock(text)} shell={shell}>{block}</RunnableBlock>
+                                ) : block;
+                              }
+                              const plain = (
                                 <code className={className} {...props}>
                                   {children}
                                 </code>
                               );
+                              // `! command`: what Claude Code asks you to run yourself
+                              const bang = !text.includes('\n') ? inlineBangCommand(text) : null;
+                              return bang ? <RunInline command={bang}>{plain}</RunInline> : plain;
                             }
                           }}
                         >

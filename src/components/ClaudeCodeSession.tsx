@@ -19,6 +19,7 @@ import { CHAT_COLUMN } from "@/lib/chatLayout";
 import { WorkingIndicator } from "@/components/WorkingIndicator";
 import { AutoContinueNotice } from "@/components/AutoContinueNotice";
 import { useAutoContinueChat } from "@/hooks/useAutoContinueChat";
+import { ChatCommandContext } from "@/contexts/ChatCommandContext";
 import { isClearCommand } from "@/lib/chatCommands";
 import { listen, type UnlistenFn } from "@/lib/tauriEvents";
 import { StreamMessage } from "./StreamMessage";
@@ -1015,6 +1016,13 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     void handleSendPromptRef.current(prompt, model, effort, permissionMode);
   });
 
+  // Run buttons on commands in replies run in this chat's folder and put
+  // their output in this chat's prompt box (RunnableCommand.tsx)
+  const chatCommands = useMemo(
+    () => (projectPath ? { projectPath, appendToPrompt: (text: string) => floatingPromptRef.current?.appendText(text) } : null),
+    [projectPath]
+  );
+
   const handleCopyAsJsonl = async () => {
     const jsonl = rawJsonlOutput.join('\n');
     await navigator.clipboard.writeText(jsonl);
@@ -1348,6 +1356,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
   }, [effectiveSession, projectPath]);
 
   const messagesList = (
+    <ChatCommandContext.Provider value={chatCommands}>
     <div
       ref={parentRef}
       className={cn("flex-1 overflow-y-auto relative", queuedPrompts.length === 0 ? "pb-44" : queuedPromptsCollapsed ? "pb-56" : "pb-96")}
@@ -1436,6 +1445,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
         </motion.div>
       )}
     </div>
+    </ChatCommandContext.Provider>
   );
 
   const projectPathInput = null; // Removed project path display

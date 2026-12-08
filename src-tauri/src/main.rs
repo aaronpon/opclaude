@@ -163,6 +163,7 @@ fn main() {
             // Remote Control servers started from the status bar
             app.manage(RemoteControlState::default());
             app.manage(LiveSessionState::default());
+            app.manage(std::sync::Arc::new(commands::user_command::UserCommandState::default()));
 
             // opcode's own Telegram bridge; its settings live in the app data folder
             let bridge_config = app
@@ -261,6 +262,10 @@ fn main() {
             autoswitch_save_settings,
             cswap_switch_to,
             cswap_switch_best,
+            commands::user_command::user_command_start,
+            commands::user_command::user_command_input,
+            commands::user_command::user_command_stop,
+            commands::user_command::user_command_open_terminal,
             browser_control_status,
             browser_set_enabled,
             cancel_claude_execution,

@@ -89,6 +89,8 @@ export interface FloatingPromptInputRef {
   addImage: (imagePath: string) => void;
   /** Puts the cursor in the prompt box */
   focus: () => void;
+  /** Adds text to the end of the prompt, on a new line, for the user to edit and send */
+  appendText: (text: string) => void;
 }
 
 /**
@@ -365,6 +367,17 @@ const FloatingPromptInputInner = (
           }, 0);
 
           return newPrompt;
+        });
+      },
+      appendText: (text: string) => {
+        setPrompt((current) => {
+          const next = current.trim() ? `${current.replace(/\s+$/, "")}\n\n${text}` : text;
+          setTimeout(() => {
+            const target = isExpanded ? expandedTextareaRef.current : textareaRef.current;
+            target?.focus();
+            target?.setSelectionRange(next.length, next.length);
+          }, 0);
+          return next;
         });
       },
       focus: () => {

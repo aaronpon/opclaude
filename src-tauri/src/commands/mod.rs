@@ -12,3 +12,4 @@ pub mod telegram;
 pub mod telegram_bridge;
 pub mod telegram_bridge_core;
 pub mod usage;
+pub mod user_command;
