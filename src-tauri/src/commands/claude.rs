@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 
 use super::browser;
 use super::codex::{self, CodexStart, CodexTranslator};
+use super::codex_history;
 use super::coding_agents::{self, AgentId};
 use super::telegram::{self, LiveSessionState, LiveShared};
 use super::telegram_bridge::{self, Binding, TelegramMode};
@@ -83,6 +84,9 @@ pub struct Session {
     pub first_message: Option<String>,
     /// Timestamp of the first user message (if available)
     pub message_timestamp: Option<String>,
+    /// `"codex"` for a Codex thread; absent for a Claude Code session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// Represents a message entry in the JSONL file
@@ -667,16 +671,18 @@ fn list_projects_blocking() -> Result<Vec<Project>, String> {
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
     let projects_dir = claude_dir.join("projects");
 
-    if !projects_dir.exists() {
-        log::warn!("Projects directory does not exist: {:?}", projects_dir);
-        return Ok(Vec::new());
-    }
-
     let mut projects = Vec::new();
 
-    // Read all directories in the projects folder
-    let entries = fs::read_dir(&projects_dir)
-        .map_err(|e| format!("Failed to read projects directory: {}", e))?;
+    // Read all directories in the projects folder (none yet if Claude Code
+    // never ran; Codex threads are still listed)
+    let entries: Vec<std::io::Result<fs::DirEntry>> = if projects_dir.exists() {
+        fs::read_dir(&projects_dir)
+            .map_err(|e| format!("Failed to read projects directory: {}", e))?
+            .collect()
+    } else {
+        log::warn!("Projects directory does not exist: {:?}", projects_dir);
+        Vec::new()
+    };
 
     for entry in entries {
         let entry = entry.map_err(|e| format!("Failed to read directory entry: {}", e))?;
@@ -746,6 +752,8 @@ fn list_projects_blocking() -> Result<Vec<Project>, String> {
         }
     }
 
+    merge_codex_projects(&mut projects, &saved_codex_sessions());
+
     // Sort projects by most recent session activity, then by creation time
     projects.sort_by(|a, b| {
         // First compare by most recent session
@@ -759,6 +767,69 @@ fn list_projects_blocking() -> Result<Vec<Project>, String> {
 
     log::info!("Found {} projects", projects.len());
     Ok(projects)
+}
+
+/// Codex's saved threads, or none when Codex has no home folder.
+fn saved_codex_sessions() -> Vec<codex_history::CodexSession> {
+    coding_agents::codex_home()
+        .map(|home| codex_history::list_sessions(&home))
+        .unwrap_or_default()
+}
+
+/// Lists each Codex thread under the project for its folder, adding a project
+/// for a folder only Codex has worked in.
+fn merge_codex_projects(projects: &mut Vec<Project>, codex: &[codex_history::CodexSession]) {
+    for thread in codex {
+        let id = encode_project_path(&thread.cwd);
+        let found = projects
+            .iter()
+            .position(|p| codex_history::same_folder(&p.path, &thread.cwd))
+            .or_else(|| projects.iter().position(|p| p.id == id));
+        match found {
+            Some(i) => {
+                let project = &mut projects[i];
+                if !project.sessions.contains(&thread.id) {
+                    project.sessions.push(thread.id.clone());
+                }
+                project.most_recent_session = Some(
+                    project.most_recent_session.map_or(thread.modified_at, |t| t.max(thread.modified_at)),
+                );
+            }
+            None => projects.push(Project {
+                id,
+                path: thread.cwd.clone(),
+                sessions: vec![thread.id.clone()],
+                created_at: thread.created_at,
+                most_recent_session: Some(thread.modified_at),
+            }),
+        }
+    }
+}
+
+/// The Codex threads for a project, as sidebar sessions: those run in its
+/// folder, or whose folder encodes to its id.
+fn codex_project_sessions(
+    project_id: &str,
+    project_path: Option<&str>,
+    codex: &[codex_history::CodexSession],
+) -> Vec<Session> {
+    codex
+        .iter()
+        .filter(|t| {
+            project_path.is_some_and(|p| codex_history::same_folder(p, &t.cwd))
+                || encode_project_path(&t.cwd) == project_id
+        })
+        .map(|t| Session {
+            id: t.id.clone(),
+            project_id: project_id.to_string(),
+            project_path: project_path.unwrap_or(&t.cwd).to_string(),
+            todo_data: None,
+            created_at: t.created_at,
+            first_message: t.first_message.clone(),
+            message_timestamp: t.message_timestamp.clone(),
+            agent: Some("codex".to_string()),
+        })
+        .collect()
 }
 
 /// Creates a new project for the given directory path
@@ -824,8 +895,15 @@ fn get_project_sessions_blocking(project_id: String) -> Result<Vec<Session>, Str
     let project_dir = claude_dir.join("projects").join(&project_id);
     let todos_dir = claude_dir.join("todos");
 
+    let codex = saved_codex_sessions();
     if !project_dir.exists() {
-        return Err(format!("Project directory not found: {}", project_id));
+        // A folder only Codex has worked in has no Claude Code project folder.
+        let mut sessions = codex_project_sessions(&project_id, None, &codex);
+        if sessions.is_empty() {
+            return Err(format!("Project directory not found: {}", project_id));
+        }
+        sessions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        return Ok(sessions);
     }
 
     // Resolve the real project path (session cwd, then filesystem match)
@@ -876,10 +954,12 @@ fn get_project_sessions_blocking(project_id: String) -> Result<Vec<Session>, Str
                     created_at,
                     first_message,
                     message_timestamp,
+                    agent: None,
                 });
             }
         }
     }
+    sessions.extend(codex_project_sessions(&project_id, Some(&project_path), &codex));
 
     // Sort sessions by creation time (newest first)
     sessions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -1261,7 +1341,15 @@ pub(crate) fn session_file(projects_dir: &std::path::Path, project_id: &str, ses
 pub async fn locate_session(session_id: String) -> Result<Option<serde_json::Value>, String> {
     let projects_dir = get_claude_dir().map_err(|e| e.to_string())?.join("projects");
     let Some(project_id) = find_session_project(&projects_dir, &session_id) else {
-        return Ok(None);
+        // A Codex thread: its project is the folder it ran in.
+        let thread = tokio::task::spawn_blocking(move || {
+            coding_agents::codex_home().and_then(|home| codex_history::find_session(&home, &session_id))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        return Ok(thread.map(|t| {
+            serde_json::json!({ "projectId": encode_project_path(&t.cwd), "projectPath": t.cwd, "agent": "codex" })
+        }));
     };
     let project_path = resolve_project_path(&projects_dir.join(&project_id), &project_id);
     Ok(Some(serde_json::json!({ "projectId": project_id, "projectPath": project_path })))
@@ -1281,8 +1369,17 @@ pub async fn load_session_history(
     );
 
     let claude_dir = get_claude_dir().map_err(|e| e.to_string())?;
-    let session_path = session_file(&claude_dir.join("projects"), &project_id, &session_id)
-        .ok_or_else(|| format!("Session file not found: {}", session_id))?;
+    let Some(session_path) = session_file(&claude_dir.join("projects"), &project_id, &session_id) else {
+        // Not a Claude Code session: read it as a Codex thread.
+        return tokio::task::spawn_blocking(move || {
+            let thread = coding_agents::codex_home()
+                .and_then(|home| codex_history::find_session(&home, &session_id))
+                .ok_or_else(|| format!("Session file not found: {}", session_id))?;
+            codex_history::load_history(&thread.path)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    };
 
     let file =
         fs::File::open(&session_path).map_err(|e| format!("Failed to open session file: {}", e))?;
@@ -1532,11 +1629,12 @@ async fn run_session(
                 .0
         }
     };
+    let mode = telegram_bridge::mode(&app);
     if agent == AgentId::Codex {
-        return run_codex_session(app, project_path, start, prompt, model, effort, permission_mode, channel).await;
+        let bridge = mode == TelegramMode::Bridge;
+        return run_codex_session(app, project_path, start, prompt, model, effort, permission_mode, channel, bridge, origin).await;
     }
 
-    let mode = telegram_bridge::mode(&app);
     let telegram = mode != TelegramMode::Off;
     let chrome = browser::enabled(&app);
     let local_turn = |app: &AppHandle| {
@@ -1625,7 +1723,11 @@ async fn run_session(
 
 /// Runs one prompt with Codex: a `codex exec --json` process for the prompt
 /// alone, whose events `codex.rs` shows as stream-json. Codex takes no
-/// prompts on stdin, so a Codex chat doesn't stay running for Telegram.
+/// prompts on stdin, so a Codex chat doesn't stay running between prompts.
+/// With opcode's own Telegram bridge on, the chat becomes the one Telegram
+/// talks to, as a Claude Code chat does: each Telegram message resumes the
+/// thread with a new `codex exec resume`, and the turn's final message goes
+/// back to Telegram. The Claude Code Telegram plugin can't reach Codex.
 async fn run_codex_session(
     app: AppHandle,
     project_path: String,
@@ -1635,6 +1737,8 @@ async fn run_codex_session(
     effort: Option<String>,
     permission_mode: Option<String>,
     channel: Option<String>,
+    telegram_bridge_on: bool,
+    origin: Origin,
 ) -> Result<(), String> {
     let codex_path = {
         let app = app.clone();
@@ -1661,8 +1765,24 @@ async fn run_codex_session(
     cmd.stdin(Stdio::null());
     let model_args = codex::model_args(&model);
     let translator = CodexTranslator::new(&project_path, model_args.get(1).cloned(), started_for.clone());
-    spawn_claude_process(
-        app,
+    // The chat Telegram talks to; a new thread's id is filled in on `init`.
+    let bridge = telegram_bridge_on.then(|| Binding {
+        project_path: project_path.clone(),
+        session_id: started_for.clone().unwrap_or_default(),
+        model: model.clone(),
+        effort: effort.clone(),
+        permission_mode: permission_mode.clone(),
+    });
+    if let Some(binding) = bridge.as_ref().filter(|b| !b.session_id.is_empty()) {
+        telegram_bridge::bind(&app, binding.clone());
+    }
+    // Before the process starts, so a quick turn's end can't come first.
+    let local_turn = bridge.is_some() && origin == Origin::Window;
+    if local_turn {
+        telegram_bridge::notify(&app, BridgeEvent::LocalTurnStarted);
+    }
+    let spawned = spawn_claude_process(
+        app.clone(),
         cmd,
         prompt,
         model,
@@ -1670,10 +1790,41 @@ async fn run_codex_session(
         started_for,
         RunChannel::Fixed(channel),
         None,
-        Some(translator),
+        Some(CodexRun { translator, bridge }),
     )
-    .await?;
-    Ok(())
+    .await;
+    if spawned.is_err() && local_turn {
+        telegram_bridge::notify(&app, BridgeEvent::ProcessExited);
+    }
+    spawned.map(|_| ())
+}
+
+/// A Codex process for [`spawn_claude_process`]: how its events become
+/// stream-json, and the Telegram bridge's binding when the bridge is on.
+struct CodexRun {
+    translator: CodexTranslator,
+    bridge: Option<Binding>,
+}
+
+/// What a translated line of a Codex chat tells the Telegram bridge.
+#[derive(Debug, PartialEq)]
+enum CodexBridgeNews {
+    /// The thread started or resumed, with this id.
+    Started(String),
+    /// The turn ended; Codex's usage limits aren't Claude accounts, so
+    /// switching accounts with cswap can't help and isn't asked for.
+    TurnDone { success: bool, text: String },
+}
+
+fn codex_bridge_news(msg: &serde_json::Value) -> Option<CodexBridgeNews> {
+    match msg["type"].as_str()? {
+        "system" if msg["subtype"] == "init" => msg["session_id"].as_str().map(|id| CodexBridgeNews::Started(id.to_string())),
+        "result" => Some(CodexBridgeNews::TurnDone {
+            success: msg["subtype"] == "success" && msg["is_error"] != true,
+            text: msg["result"].as_str().unwrap_or("").to_string(),
+        }),
+        _ => None,
+    }
 }
 
 /// Cancel the currently running Claude Code execution
@@ -1892,7 +2043,7 @@ async fn spawn_claude_process(
     started_for: Option<String>,
     run_channel: RunChannel,
     live: Option<Arc<std::sync::Mutex<LiveShared>>>,
-    codex: Option<CodexTranslator>,
+    codex: Option<CodexRun>,
 ) -> Result<(Option<tokio::process::ChildStdin>, u32), String> {
     use std::sync::Mutex;
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -1961,7 +2112,12 @@ async fn spawn_claude_process(
     let live_stdout = live.clone();
     let run_out = run_channel.clone();
     let is_codex = codex.is_some();
-    let mut codex = codex;
+    let (mut codex, codex_bridge) = match codex {
+        Some(run) => (Some(run.translator), run.bridge),
+        None => (None, None),
+    };
+    let codex_bridge_exit = codex_bridge.is_some();
+    let mut codex_bridge = codex_bridge;
     let stdout_task = tokio::spawn(async move {
         let mut lines = stdout_reader.lines();
         while let Ok(Some(raw_line)) = lines.next_line().await {
@@ -2064,6 +2220,23 @@ async fn spawn_claude_process(
                     }
                 }
             }
+            if let (Some(binding), Some(msg)) = (codex_bridge.as_mut(), parsed.as_ref()) {
+                match codex_bridge_news(msg) {
+                    Some(CodexBridgeNews::Started(id)) => {
+                        if binding.session_id != id {
+                            binding.session_id = id;
+                            telegram_bridge::bind(&app_handle, binding.clone());
+                        }
+                    }
+                    Some(CodexBridgeNews::TurnDone { success, text }) => {
+                        telegram_bridge::notify(
+                            &app_handle,
+                            BridgeEvent::TurnDone { success, text, usage_limit: false },
+                        );
+                    }
+                    None => {}
+                }
+            }
             if let Some(o) = observed {
                 if let Some(success) = o.turn_done {
                     if let Some(ref session_id) = *session_id_holder_clone.lock().unwrap() {
@@ -2114,8 +2287,8 @@ async fn spawn_claude_process(
 
         // The bridge hears about the exit of the chat process it uses; one that
         // was replaced (and so let go of first) does not count.
-        if live.is_some()
-            && app_handle_wait.state::<LiveSessionState>().pid().await == Some(pid)
+        if codex_bridge_exit
+            || (live.is_some() && app_handle_wait.state::<LiveSessionState>().pid().await == Some(pid))
         {
             telegram_bridge::notify(&app_handle_wait, BridgeEvent::ProcessExited);
         }
@@ -3715,5 +3888,95 @@ mod session_lookup_tests {
         // A bad project id falls back to the search instead of being joined on
         let expected = dir.path().join("C--Users-me-vura-one-site").join(format!("{}.jsonl", SESSION));
         assert_eq!(session_file(dir.path(), "../..", SESSION), Some(expected));
+    }
+}
+
+#[cfg(test)]
+mod codex_listing_tests {
+    use super::*;
+
+    fn thread(id: &str, cwd: &str, at: u64) -> codex_history::CodexSession {
+        codex_history::CodexSession {
+            id: id.to_string(),
+            cwd: cwd.to_string(),
+            path: PathBuf::from(format!("/codex/rollout-{}.jsonl", id)),
+            created_at: at,
+            modified_at: at + 10,
+            first_message: Some("say hello".to_string()),
+            message_timestamp: None,
+        }
+    }
+
+    fn project(path: &str, latest: Option<u64>) -> Project {
+        Project {
+            id: encode_project_path(path),
+            path: path.to_string(),
+            sessions: vec!["c1".to_string()],
+            created_at: 1,
+            most_recent_session: latest,
+        }
+    }
+
+    #[test]
+    fn codex_turns_reach_the_telegram_bridge() {
+        let mut t = CodexTranslator::new("/work/app", None, None);
+        let mut news = Vec::new();
+        for raw in [
+            r#"{"type":"thread.started","thread_id":"01a26b0b-1963-7253-b56d-0f1a03821e27"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.completed","item":{"id":"i0","type":"agent_message","text":"Hello from Codex."}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":5,"cached_input_tokens":0,"output_tokens":3}}"#,
+        ] {
+            for line in t.translate(raw) {
+                let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+                news.extend(codex_bridge_news(&msg));
+            }
+        }
+        assert_eq!(
+            news,
+            [
+                CodexBridgeNews::Started("01a26b0b-1963-7253-b56d-0f1a03821e27".to_string()),
+                CodexBridgeNews::TurnDone { success: true, text: "Hello from Codex.".to_string() },
+            ]
+        );
+        let mut t = CodexTranslator::new("/work/app", None, Some("aa-1".to_string()));
+        let failed: Vec<_> = t
+            .translate(r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit."}}"#)
+            .iter()
+            .filter_map(|l| codex_bridge_news(&serde_json::from_str(l).unwrap()))
+            .collect();
+        assert_eq!(failed, [CodexBridgeNews::TurnDone { success: false, text: "You've hit your usage limit.".to_string() }]);
+    }
+
+    #[test]
+    fn codex_threads_join_their_folders_project() {
+        let mut projects = vec![project("/work/app", Some(50))];
+        merge_codex_projects(
+            &mut projects,
+            &[thread("aa-1", "/work/app/", 100), thread("bb-2", "/work/new", 20)],
+        );
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].sessions, ["c1", "aa-1"]);
+        assert_eq!(projects[0].most_recent_session, Some(110));
+        assert_eq!(projects[1].id, encode_project_path("/work/new"));
+        assert_eq!(projects[1].path, "/work/new");
+        assert_eq!(projects[1].sessions, ["bb-2"]);
+    }
+
+    #[test]
+    fn a_projects_codex_sessions_are_marked() {
+        let codex = [thread("aa-1", "/work/app", 100), thread("bb-2", "/work/other", 20)];
+        let id = encode_project_path("/work/app");
+        let found = codex_project_sessions(&id, Some("/work/app"), &codex);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "aa-1");
+        assert_eq!(found[0].agent.as_deref(), Some("codex"));
+        assert_eq!(found[0].project_id, id);
+        // A Codex-only project has no saved path: the thread's folder is used.
+        let only = codex_project_sessions(&encode_project_path("/work/other"), None, &codex);
+        assert_eq!(only[0].project_path, "/work/other");
+        // A Claude session doesn't carry the field.
+        let json = serde_json::to_value(Session { agent: None, ..found[0].clone() }).unwrap();
+        assert!(json.get("agent").is_none());
     }
 }

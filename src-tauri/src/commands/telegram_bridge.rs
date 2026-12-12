@@ -439,8 +439,23 @@ async fn run_action(app: &AppHandle, action: Action) {
             app.state::<LiveSessionState>()
                 .send_control(json!({ "subtype": "interrupt" }))
                 .await;
+            // A Codex chat runs a process per prompt and takes no control
+            // messages: stop that process instead.
+            if let Some(binding) = state.binding() {
+                if bound_to_codex(&binding).await {
+                    let _ = super::claude::cancel_claude_execution(app.clone(), Some(binding.session_id)).await;
+                }
+            }
         }
     }
+}
+
+/// Whether the connected chat is a Codex thread.
+async fn bound_to_codex(binding: &Binding) -> bool {
+    let id = binding.session_id.clone();
+    tokio::task::spawn_blocking(move || super::coding_agents::agent_for_session(&id))
+        .await
+        .map_or(false, |agent| agent == super::coding_agents::AgentId::Codex)
 }
 
 /// Runs `cswap switch` (to `target`, or to the best account) and returns
@@ -511,6 +526,9 @@ async fn status_text(app: &AppHandle, state: &BridgeState) -> String {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| b.project_path.clone());
             lines.push(format!("Chat: {} (session {})", name, b.session_id.chars().take(8).collect::<String>()));
+            if bound_to_codex(&b).await {
+                lines.push("Agent: Codex (accounts below are Claude's and don't change Codex)".to_string());
+            }
         }
         None => lines.push("Chat: none connected yet".to_string()),
     }

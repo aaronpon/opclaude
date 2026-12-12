@@ -29,6 +29,44 @@ export interface LimitStop {
   resetsAt: number | null;
   /** The prompt came from Telegram; opcode's bridge retries those itself. */
   telegram: boolean;
+  /**
+   * A Codex chat. Its limits belong to the ChatGPT account Codex signs in
+   * with, so switching Claude accounts with cswap can't free it: it waits
+   * for the reset Codex names.
+   */
+  codex: boolean;
+}
+
+/** Whether the chat runs on Codex: its `init` says so (see codex.rs). */
+export function isCodexChat(messages: any[]): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.type === "system" && m.subtype === "init") return m.agent === "codex";
+  }
+  return false;
+}
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/**
+ * The reset time in a Codex usage-limit message, in ms (local time, as
+ * Codex writes it): "Try again at 3:45 PM." for today, or "try again at
+ * Dec 13th, 2026 3:45 PM." (codex-rs/protocol/src/error.rs,
+ * `format_retry_timestamp`). Null when the message names none.
+ */
+export function codexResetAt(text: string, now: number): number | null {
+  const m = /try again at (?:([A-Za-z]{3}) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}) )?(\d{1,2}):(\d{2}) ?([AP]M)/i.exec(text);
+  if (!m) return null;
+  let hour = Number(m[4]) % 12;
+  if (m[6].toUpperCase() === "PM") hour += 12;
+  const d = new Date(now);
+  if (m[1]) {
+    const month = MONTHS.indexOf(m[1].toLowerCase());
+    if (month < 0) return null;
+    d.setFullYear(Number(m[3]), month, Number(m[2]));
+  }
+  d.setHours(hour, Number(m[5]), 0, 0);
+  return d.getTime();
 }
 
 function blocks(message: any): any[] {
@@ -92,8 +130,10 @@ export function usageLimitStop(messages: any[]): LimitStop | null {
     const m = /\|(\d{10})\b/.exec(String(result.result ?? ""));
     if (m) resetsAt = Number(m[1]) * 1000;
   }
+  const codex = isCodexChat(messages);
+  if (resetsAt === null && codex) resetsAt = codexResetAt(String(result.result ?? ""), Date.now());
   const prompt = start > 0 ? promptText(messages[start - 1]) ?? "" : "";
-  return { resetsAt, telegram: prompt.trimStart().startsWith("<telegram") };
+  return { resetsAt, telegram: prompt.trimStart().startsWith("<telegram"), codex };
 }
 
 /**

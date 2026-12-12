@@ -137,6 +137,11 @@ export const SessionList: React.FC<SessionListProps> = ({
                           </p>
                         </div>
                       </div>
+                      {session.agent === "codex" && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-caption font-medium bg-muted text-muted-foreground">
+                          Codex
+                        </span>
+                      )}
                       {session.todo_data && (
                         <span className="inline-flex items-center px-1.5 py-0.5 rounded text-caption font-medium bg-primary/10 text-primary">
                           Todo

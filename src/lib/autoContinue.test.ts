@@ -7,6 +7,8 @@ import {
   formatWait,
   isUsageLimitResult,
   usageLimitStop,
+  codexResetAt,
+  isCodexChat,
 } from "./autoContinue";
 
 const prompt = (text: string) => ({ type: "user", message: { role: "user", content: [{ type: "text", text }] } });
@@ -44,7 +46,7 @@ describe("isUsageLimitResult", () => {
 describe("usageLimitStop", () => {
   test("takes the reset from the rejected rate_limit_event", () => {
     const stop = usageLimitStop([prompt("build it"), rejected(1796748600), limited]);
-    expect(stop).toEqual({ resetsAt: 1796748600 * 1000, telegram: false });
+    expect(stop).toEqual({ resetsAt: 1796748600 * 1000, telegram: false, codex: false });
   });
 
   test("falls back to the reset in the result text", () => {
@@ -113,4 +115,37 @@ test("formatWait", () => {
   expect(formatWait(4 * 60_000)).toBe("in 4m");
   expect(formatWait(72 * 60_000)).toBe("in 1h 12m");
   expect(formatWait(3 * 86_400_000)).toBe("in 3 days");
+});
+
+describe("Codex chats", () => {
+  const init = { type: "system", subtype: "init", session_id: "01a26b0b", agent: "codex", model: "gpt-5.5" };
+  // What codex.rs makes of a turn.failed carrying Codex's usage-limit error
+  const codexLimited = (text: string) => ({
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    result: text,
+  });
+
+  test("a Codex limit waits for Codex's reset, with no account switch", () => {
+    const now = new Date(2026, 11, 12, 10, 0).getTime();
+    const at = codexResetAt("You’ve hit your usage limit. Try again at 3:45 PM.", now);
+    expect(at).toBe(new Date(2026, 11, 12, 15, 45).getTime());
+    const later = codexResetAt(
+      "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 13th, 2026 9:05 AM.",
+      now,
+    );
+    expect(later).toBe(new Date(2026, 11, 13, 9, 5).getTime());
+    expect(codexResetAt("You’ve hit your usage limit. Try again later.", now)).toBeNull();
+    expect(codexResetAt("try again at 12:30 AM", now)).toBe(new Date(2026, 11, 12, 0, 30).getTime());
+  });
+
+  test("usageLimitStop marks Codex chats", () => {
+    const stop = usageLimitStop([init, prompt("go"), codexLimited("You’ve hit your usage limit. Try again later.")]);
+    expect(stop).toEqual({ resetsAt: null, telegram: false, codex: true });
+    expect(isCodexChat([init, prompt("go")])).toBe(true);
+    expect(isCodexChat([{ type: "system", subtype: "init", session_id: "c" }, prompt("go")])).toBe(false);
+    // A Claude chat is unchanged
+    expect(usageLimitStop([prompt("go"), limited])?.codex).toBe(false);
+  });
 });

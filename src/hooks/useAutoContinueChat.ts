@@ -17,6 +17,8 @@ export interface PendingContinue {
   kind: "switched" | "reset";
   /** cswap's message about the switch, when there was one. */
   note?: string;
+  /** A Codex chat: no cswap account switch before continuing. */
+  codex?: boolean;
 }
 
 /** How often a wait is checked; a timer set hours ahead drifts while the PC sleeps. */
@@ -55,6 +57,11 @@ export function useAutoContinueChat(messages: any[], isLoading: boolean, send: (
     }
     let cancelled = false;
     (async () => {
+      // Codex's limits aren't Claude accounts: wait for the reset Codex names
+      if (stop.codex) {
+        setPending({ at: continueAt(stop.resetsAt, null, Date.now()), kind: "reset", codex: true });
+        return;
+      }
       // Telegram prompts are retried on the best account by opcode's bridge
       if (!stop.telegram && immediate.current < MAX_IMMEDIATE) {
         const switched = await api.cswapSwitchBest().catch(() => null);
@@ -78,7 +85,7 @@ export function useAutoContinueChat(messages: any[], isLoading: boolean, send: (
 
   const fire = useCallback(async (which: PendingContinue) => {
     setPending(null);
-    if (which.kind === "reset") {
+    if (which.kind === "reset" && !which.codex) {
       immediate.current = 0;
       // The account that reset may not be the active one
       await api.cswapSwitchBest().catch(() => null);

@@ -169,6 +169,8 @@ export interface Session {
   first_message?: string;
   /** Timestamp of the first user message (if available) */
   message_timestamp?: string;
+  /** "codex" for a Codex thread; absent for a Claude Code session */
+  agent?: string;
 }
 
 /**

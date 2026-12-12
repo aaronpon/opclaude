@@ -3,6 +3,7 @@ pub mod auto_switch;
 pub mod browser;
 pub mod claude;
 pub mod codex;
+pub mod codex_history;
 pub mod coding_agents;
 pub mod cswap;
 pub mod mcp;
