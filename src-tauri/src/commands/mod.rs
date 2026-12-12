@@ -2,6 +2,8 @@ pub mod agents;
 pub mod auto_switch;
 pub mod browser;
 pub mod claude;
+pub mod codex;
+pub mod coding_agents;
 pub mod cswap;
 pub mod mcp;
 pub mod proxy;

@@ -33,6 +33,33 @@ export interface CswapAccount {
 
 /** A `claude remote-control` server started from the status bar */
 /** How Telegram reaches opcode chats (see telegram_bridge.rs) */
+/** A coding agent CLI opclaude can run */
+export type CodingAgentId = "claude" | "codex";
+export type CodingAgentPreference = "auto" | CodingAgentId;
+
+/** What detection found for one agent (see src-tauri/src/commands/coding_agents.rs) */
+export interface CodingAgentStatus {
+  id: CodingAgentId;
+  name: string;
+  installed: boolean;
+  path: string | null;
+  /** "path", "standard" (a usual install folder) or "custom" */
+  source: string | null;
+  version: string | null;
+  minVersion: string;
+  usable: boolean;
+  signedIn: boolean | null;
+}
+
+export interface CodingAgentsReport {
+  agents: CodingAgentStatus[];
+  preference: CodingAgentPreference;
+  /** Set when the OPCLAUDE_AGENT environment variable overrides the setting */
+  envOverride: string | null;
+  /** The agent a new chat starts with */
+  selected: CodingAgentId | null;
+}
+
 export type TelegramMode = "bridge" | "plugin" | "off";
 
 /** opcode's own Telegram bridge */
@@ -1242,6 +1269,16 @@ export const api = {
   /** Changes how Telegram reaches opcode chats */
   async telegramSetMode(mode: TelegramMode): Promise<void> {
     return apiCall("telegram_set_mode", { mode });
+  },
+
+  /** Detects the installed coding agents (Claude Code, Codex) and which one new chats use */
+  async detectCodingAgents(refresh = false): Promise<CodingAgentsReport> {
+    return apiCall<CodingAgentsReport>("detect_coding_agents", { refresh });
+  },
+
+  /** Chooses the coding agent for new chats: auto, claude or codex */
+  async setCodingAgent(agent: CodingAgentPreference): Promise<CodingAgentsReport> {
+    return apiCall<CodingAgentsReport>("set_coding_agent", { agent });
   },
 
   /** Whether chats start with Claude in Chrome (`--chrome`) */

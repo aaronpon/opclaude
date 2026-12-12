@@ -24,12 +24,13 @@ The builds aren't code-signed. On Windows, SmartScreen asks you to confirm: choo
 
 ### What you need
 
-- **Claude Code**, installed and logged in (`claude` on your PATH).
+- **Claude Code** (`claude`) or **Codex** (`codex`), installed and logged in. opclaude finds whichever is installed.
 - **claude-swap** (optional), for the account features: `uv tool install claude-swap`, then `cswap add` for each account. See [its README](https://github.com/realiti4/claude-swap#installation).
 
 ## What it does
 
 - **Claude-app layout.** Your open chats are listed in a sidebar, each chat sits in one centred column, and the prompt box is a single line. The model, effort and permission mode are under the prompt box.
+- **Claude Code or Codex.** opclaude detects which agent CLIs are installed (on your PATH or in the usual install folders), checks their version and whether they're signed in, and starts new chats with Claude Code, or with Codex when Claude Code isn't ready. Pick one yourself under **Settings → General → Coding agent**, or set `OPCLAUDE_AGENT=claude` or `OPCLAUDE_AGENT=codex`. A chat you go back to keeps the agent it started with. Codex chats run `codex exec --json` for each prompt; the account, usage, Telegram and Remote Control features are for Claude Code chats.
 - **Several chats at once.** Each chat runs its own Claude Code process. A spinner in the sidebar shows which chats are working.
 - **See what Claude is doing.** One line names the current step ("Running the tests…", "Editing weather.py…"). A terminal icon shows shells and terminals Claude left running in the background. Tool calls and thinking stay hidden unless you turn them on in Settings.
 - **Accounts and usage (claude-swap).** The status bar shows the active account's 5-hour and 7-day usage. opclaude can run `cswap auto`, which moves to another account before the current one runs out.

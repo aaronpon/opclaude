@@ -11,6 +11,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use super::browser;
+use super::codex::{self, CodexStart, CodexTranslator};
+use super::coding_agents::{self, AgentId};
 use super::telegram::{self, LiveSessionState, LiveShared};
 use super::telegram_bridge::{self, Binding, TelegramMode};
 use super::telegram_bridge_core::Event as BridgeEvent;
@@ -1513,6 +1515,27 @@ async fn run_session(
     origin: Origin,
     channel: Option<String>,
 ) -> Result<(), String> {
+    // A resumed chat keeps the agent that started it; a new one gets the
+    // agent chosen in Settings, or the one detected (see coding_agents.rs).
+    let agent = match &start {
+        SessionStart::Resume(id) => {
+            let id = id.clone();
+            tauri::async_runtime::spawn_blocking(move || coding_agents::agent_for_session(&id))
+                .await
+                .unwrap_or(AgentId::Claude)
+        }
+        _ => {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || coding_agents::agent_for_new_chat(&app))
+                .await
+                .map_err(|e| e.to_string())??
+                .0
+        }
+    };
+    if agent == AgentId::Codex {
+        return run_codex_session(app, project_path, start, prompt, model, effort, permission_mode, channel).await;
+    }
+
     let mode = telegram_bridge::mode(&app);
     let telegram = mode != TelegramMode::Off;
     let chrome = browser::enabled(&app);
@@ -1560,7 +1583,7 @@ async fn run_session(
 
     let mut cmd = create_system_command(&claude_path, args, &project_path);
     if !telegram {
-        spawn_claude_process(app, cmd, prompt, model, project_path, started_for, RunChannel::Fixed(channel), None).await?;
+        spawn_claude_process(app, cmd, prompt, model, project_path, started_for, RunChannel::Fixed(channel), None, None).await?;
         return Ok(());
     }
 
@@ -1580,6 +1603,7 @@ async fn run_session(
         started_for.clone(),
         RunChannel::Live(shared.clone()),
         Some(shared.clone()),
+        None,
     )
     .await?;
     let stdin = stdin.ok_or("Claude Code has no stdin")?;
@@ -1596,6 +1620,59 @@ async fn run_session(
     )
     .await?;
     local_turn(&app);
+    Ok(())
+}
+
+/// Runs one prompt with Codex: a `codex exec --json` process for the prompt
+/// alone, whose events `codex.rs` shows as stream-json. Codex takes no
+/// prompts on stdin, so a Codex chat doesn't stay running for Telegram.
+async fn run_codex_session(
+    app: AppHandle,
+    project_path: String,
+    start: SessionStart,
+    prompt: String,
+    model: String,
+    effort: Option<String>,
+    permission_mode: Option<String>,
+    channel: Option<String>,
+) -> Result<(), String> {
+    let codex_path = {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || coding_agents::binary_for(&app, AgentId::Codex))
+            .await
+            .map_err(|e| e.to_string())??
+    };
+    let (codex_start, started_for) = match &start {
+        SessionStart::New => (CodexStart::New, None),
+        SessionStart::Continue => (CodexStart::Last, None),
+        SessionStart::Resume(id) => (CodexStart::Resume(id.as_str()), Some(id.clone())),
+    };
+    let args = codex::exec_args(
+        codex_start,
+        &prompt,
+        &model,
+        effort.as_deref(),
+        permission_mode.as_deref(),
+        &project_path,
+    );
+    log::info!("Starting Codex in {} ({:?})", project_path, &args[..args.len().saturating_sub(1)]);
+    let mut cmd = create_system_command(&codex_path, args, &project_path);
+    // No stdin: `codex exec` would otherwise wait to read more instructions.
+    cmd.stdin(Stdio::null());
+    let model_args = codex::model_args(&model);
+    let translator = CodexTranslator::new(&project_path, model_args.get(1).cloned(), started_for.clone());
+    spawn_claude_process(
+        app,
+        cmd,
+        prompt,
+        model,
+        project_path,
+        started_for,
+        RunChannel::Fixed(channel),
+        None,
+        Some(translator),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1815,6 +1892,7 @@ async fn spawn_claude_process(
     started_for: Option<String>,
     run_channel: RunChannel,
     live: Option<Arc<std::sync::Mutex<LiveShared>>>,
+    codex: Option<CodexTranslator>,
 ) -> Result<(Option<tokio::process::ChildStdin>, u32), String> {
     use std::sync::Mutex;
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -1882,10 +1960,18 @@ async fn spawn_claude_process(
     let model_clone = model.clone();
     let live_stdout = live.clone();
     let run_out = run_channel.clone();
+    let is_codex = codex.is_some();
+    let mut codex = codex;
     let stdout_task = tokio::spawn(async move {
         let mut lines = stdout_reader.lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            log::debug!("Claude stdout: {}", line);
+        while let Ok(Some(raw_line)) = lines.next_line().await {
+            log::debug!("Claude stdout: {}", raw_line);
+            // Codex's events become the stream-json lines Claude Code prints.
+            let translated = match codex.as_mut() {
+                Some(t) => t.translate(&raw_line),
+                None => vec![raw_line],
+            };
+            for line in translated {
             let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
 
             // Parse the line to check for init message with session ID
@@ -1991,6 +2077,7 @@ async fn spawn_claude_process(
                     );
                 }
             }
+            }
         }
     });
 
@@ -2000,6 +2087,9 @@ async fn spawn_claude_process(
     let stderr_task = tokio::spawn(async move {
         let mut lines = stderr_reader.lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            if is_codex && codex::is_stderr_noise(&line) {
+                continue;
+            }
             log::error!("Claude stderr: {}", line);
             // Emit error lines to the frontend with session isolation if we have session ID
             if let Some(ref session_id) = *session_id_holder_clone2.lock().unwrap() {

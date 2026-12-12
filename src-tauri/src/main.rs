@@ -189,6 +189,14 @@ fn main() {
                 .map(|dir| dir.join("browser.json"))
                 .unwrap_or_else(|_| std::path::PathBuf::from("browser.json"));
             app.manage(BrowserState::new(browser_config));
+
+            // Which coding agent (Claude Code or Codex) new chats use
+            let agents_config = app
+                .path()
+                .app_data_dir()
+                .map(|dir| dir.join("agents.json"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("agents.json"));
+            app.manage(commands::coding_agents::CodingAgentState::new(agents_config));
             commands::auto_switch::start_on_launch(app.handle().clone());
 
             // Apply window vibrancy with rounded corners on macOS
@@ -237,6 +245,8 @@ fn main() {
             open_new_session,
             get_system_prompt,
             check_claude_version,
+            commands::coding_agents::detect_coding_agents,
+            commands::coding_agents::set_coding_agent,
             save_system_prompt,
             save_claude_settings,
             find_claude_md_files,
