@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { useAutoContinue, useShowThinking, useShowToolCalls } from "@/hooks/useShowThinking";
 import { AutoSwitchSettings } from "./AutoSwitchSettings";
+import { CodingAgentSettings } from "./CodingAgentSettings";
 import { SelectComponent } from "@/components/ui/select";
 import type { TelegramMode } from "@/lib/api";
 import { motion, AnimatePresence } from "framer-motion";
@@ -750,6 +751,11 @@ export const Settings: React.FC<SettingsProps> = ({
                       </div>
                     </div>
                     
+                    {/* Coding agent: Claude Code, Codex or auto-detect */}
+                    <div className="border-t border-border pt-4">
+                      <CodingAgentSettings />
+                    </div>
+
                     {/* Claude Binary Path Selector */}
                     <div className="space-y-3">
                       <ClaudeVersionSelector
