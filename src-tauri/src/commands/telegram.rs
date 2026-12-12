@@ -96,7 +96,8 @@ pub struct Observed {
     pub turn_done: Option<bool>,
     /// The turn's final text, when it ends.
     pub result_text: String,
-    /// The turn failed because the account ran out of usage.
+    /// The turn failed because the account ran out of usage, or its sign-in
+    /// expired: switching to another account can help either way.
     pub usage_limit: bool,
     /// The line starts a turn opcode did not ask for: a channel message.
     pub channel_turn: bool,
@@ -132,6 +133,24 @@ pub fn is_usage_limit(msg: &Value) -> bool {
         .any(|phrase| text.contains(phrase))
 }
 
+/// Whether a failed turn's `result` reports an account whose sign-in no
+/// longer works: HTTP 401, or Claude Code's messages for it ("Failed to
+/// authenticate. API Error: 401 OAuth token has expired...", read from
+/// Claude Code 2.1.346; "Invalid API key · Please run /login"). Another
+/// cswap account can take over, as for a usage limit.
+pub fn is_login_expired(msg: &Value) -> bool {
+    if msg["is_error"] != true && msg["subtype"] == "success" {
+        return false;
+    }
+    if msg["api_error_status"].as_i64() == Some(401) {
+        return true;
+    }
+    let text = msg["result"].as_str().unwrap_or("").to_lowercase();
+    ["failed to authenticate", "oauth token has expired", "please run /login", "invalid api key"]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+}
+
 /// Records what a stdout line says about the session, the channel and the turn.
 pub fn observe(shared: &StdMutex<LiveShared>, msg: &Value) -> Observed {
     let mut s = shared.lock().unwrap();
@@ -156,7 +175,7 @@ pub fn observe(shared: &StdMutex<LiveShared>, msg: &Value) -> Observed {
             Observed {
                 turn_done: Some(success),
                 result_text: msg["result"].as_str().unwrap_or("").to_string(),
-                usage_limit: is_usage_limit(msg),
+                usage_limit: is_usage_limit(msg) || is_login_expired(msg),
                 ..Observed::forward(true)
             }
         }
@@ -273,6 +292,9 @@ pub struct LiveSession {
     effort: Option<String>,
     started_for: Option<String>,
     shared: Arc<StdMutex<LiveShared>>,
+    /// `cswap::account_switches()` when the process started: it keeps that
+    /// account's sign-in until it exits.
+    switches: u64,
 }
 
 #[derive(Default)]
@@ -315,7 +337,8 @@ impl LiveSessionState {
                     || live.started_for.as_deref() == Some(session_id))
         } && live.project_path == project_path
             && live.model == model
-            && live.effort == *effort;
+            && live.effort == *effort
+            && live.switches == super::cswap::account_switches();
         if !matches {
             return false;
         }
@@ -402,6 +425,7 @@ impl LiveSessionState {
             effort,
             started_for,
             shared,
+            switches: super::cswap::account_switches(),
         });
         Ok(())
     }
@@ -552,6 +576,17 @@ mod tests {
         assert!(!o.usage_limit);
         assert!(!s.lock().unwrap().turn_open);
         assert_eq!(s.lock().unwrap().session_id.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn expired_sign_ins_are_recognised() {
+        // What Claude Code 2.1.346 printed for a 401 from the API
+        let expired = json!({ "type": "result", "subtype": "success", "is_error": true, "api_error_status": 401,
+            "result": "Failed to authenticate. API Error: 401 OAuth token has expired. Please obtain a new token or refresh your existing token." });
+        assert!(is_login_expired(&expired));
+        assert!(is_login_expired(&json!({ "type": "result", "is_error": true, "result": "Invalid API key · Please run /login" })));
+        assert!(!is_login_expired(&json!({ "type": "result", "subtype": "success", "is_error": false, "result": "run /login to sign in" })));
+        assert!(!is_login_expired(&json!({ "type": "result", "is_error": true, "api_error_status": 429, "result": "" })));
     }
 
     #[test]

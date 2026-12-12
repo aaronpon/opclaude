@@ -1774,7 +1774,7 @@ async fn run_codex_session(
         permission_mode: permission_mode.clone(),
     });
     if let Some(binding) = bridge.as_ref().filter(|b| !b.session_id.is_empty()) {
-        telegram_bridge::bind(&app, binding.clone());
+        telegram_bridge::bind_agent(&app, binding.clone(), true);
     }
     // Before the process starts, so a quick turn's end can't come first.
     let local_turn = bridge.is_some() && origin == Origin::Window;
@@ -2118,6 +2118,12 @@ async fn spawn_claude_process(
     };
     let codex_bridge_exit = codex_bridge.is_some();
     let mut codex_bridge = codex_bridge;
+    // A Codex turn's end, told to the bridge only once the process is gone:
+    // `codex exec` keeps running briefly after its result, and a Telegram
+    // message delivered meanwhile would start a process that replaces this
+    // one before the window hears that its turn ended.
+    let codex_turn: Arc<Mutex<Option<(bool, String)>>> = Arc::new(Mutex::new(None));
+    let codex_turn_out = codex_turn.clone();
     let stdout_task = tokio::spawn(async move {
         let mut lines = stdout_reader.lines();
         while let Ok(Some(raw_line)) = lines.next_line().await {
@@ -2225,14 +2231,11 @@ async fn spawn_claude_process(
                     Some(CodexBridgeNews::Started(id)) => {
                         if binding.session_id != id {
                             binding.session_id = id;
-                            telegram_bridge::bind(&app_handle, binding.clone());
+                            telegram_bridge::bind_agent(&app_handle, binding.clone(), true);
                         }
                     }
                     Some(CodexBridgeNews::TurnDone { success, text }) => {
-                        telegram_bridge::notify(
-                            &app_handle,
-                            BridgeEvent::TurnDone { success, text, usage_limit: false },
-                        );
+                        *codex_turn_out.lock().unwrap() = Some((success, text));
                     }
                     None => {}
                 }
@@ -2287,8 +2290,9 @@ async fn spawn_claude_process(
 
         // The bridge hears about the exit of the chat process it uses; one that
         // was replaced (and so let go of first) does not count.
-        if codex_bridge_exit
-            || (live.is_some() && app_handle_wait.state::<LiveSessionState>().pid().await == Some(pid))
+        if !codex_bridge_exit
+            && live.is_some()
+            && app_handle_wait.state::<LiveSessionState>().pid().await == Some(pid)
         {
             telegram_bridge::notify(&app_handle_wait, BridgeEvent::ProcessExited);
         }
@@ -2345,6 +2349,16 @@ async fn spawn_claude_process(
                 }
             }
             }
+        }
+
+        // Now that the window has heard the turn end, a Codex chat's bridge
+        // may hand over the next Telegram message.
+        if codex_bridge_exit {
+            let event = match codex_turn.lock().unwrap().take() {
+                Some((success, text)) => BridgeEvent::TurnDone { success, text, usage_limit: false },
+                None => BridgeEvent::ProcessExited,
+            };
+            telegram_bridge::notify(&app_handle_wait, event);
         }
 
         // Tell the chat the process is gone, so it stops listing the

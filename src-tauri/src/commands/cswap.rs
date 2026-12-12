@@ -7,8 +7,33 @@
 //! `--json` contract (docs/json-output.md in claude-swap).
 
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
+
+/// How many times the active account has changed while opcode runs. A chat
+/// process keeps the sign-in it started with, so a live chat started before
+/// a switch is let go and the next prompt resumes it in a new process.
+static ACCOUNT_SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Notes that the active Claude account changed.
+pub(crate) fn note_account_switch() {
+    ACCOUNT_SWITCHES.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The number of account switches so far (see `note_account_switch`).
+pub(crate) fn account_switches() -> u64 {
+    ACCOUNT_SWITCHES.load(Ordering::SeqCst)
+}
+
+/// Whether `cswap switch ... --json` output reports a change of account:
+/// anything but an error or `"switched": false`.
+pub(crate) fn output_switched(out: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(out.trim()) {
+        Ok(v) => v.get("error").is_none() && v.get("switched") != Some(&serde_json::Value::Bool(false)),
+        Err(_) => false,
+    }
+}
 
 pub(crate) async fn run_cswap(args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("cswap");
@@ -28,6 +53,9 @@ pub(crate) async fn run_cswap(args: &[&str]) -> Result<String, String> {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if stdout.trim().is_empty() {
         return Err(format!("cswap {} printed nothing", args.join(" ")));
+    }
+    if args.first() == Some(&"switch") && output_switched(&stdout) {
+        note_account_switch();
     }
     Ok(stdout)
 }
@@ -62,6 +90,15 @@ pub(crate) fn status_from(list_out: &str, auto_out: Option<&str>) -> Result<serd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_output_says_whether_the_account_changed() {
+        assert!(output_switched(r#"{"switched": true, "message": "Switched to account 2"}"#));
+        assert!(output_switched(r#"{"message": "Switched to account 2"}"#));
+        assert!(!output_switched(r#"{"switched": false, "message": "Already the best account"}"#));
+        assert!(!output_switched(r#"{"error": {"message": "no such account"}}"#));
+        assert!(!output_switched("not json"));
+    }
 
     /// `cswap list --json` as cswap 1.3.0b1 prints it, with made-up accounts.
     const LIST: &str = r#"{

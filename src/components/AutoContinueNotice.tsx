@@ -18,9 +18,10 @@ export const AutoContinueNotice: React.FC<{
     return () => window.clearInterval(id);
   }, []);
 
+  const reason = pending.loginExpired ? "Sign-in expired." : "Usage limit reached.";
   const text =
     pending.kind === "switched"
-      ? `Usage limit reached. ${pending.note ? `${pending.note.replace(/\.?$/, ".")} ` : "Switched account. "}Continuing…`
+      ? `${reason} ${pending.note ? `${pending.note.replace(/\.?$/, ".")} ` : "Switched account. "}Continuing…`
       : `Usage limit reached. Continuing at ${formatContinueTime(pending.at, now)} (${formatWait(pending.at - now)}).`;
 
   return (

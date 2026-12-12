@@ -89,6 +89,9 @@ pub struct BridgeCore {
     /// A stopped turn's result is still to come; it is dropped, not sent.
     stopping: bool,
     has_binding: bool,
+    /// The connected chat runs Codex, not Claude Code (for the wording of
+    /// replies).
+    codex: bool,
 }
 
 pub const HELP: &str = "Messages you send here go to the opcode chat you last used, and Claude's answer comes back here.\n\n\
@@ -138,6 +141,11 @@ impl BridgeCore {
 
     pub fn set_binding(&mut self, has_binding: bool) {
         self.has_binding = has_binding;
+    }
+
+    /// Whether the connected chat runs Codex.
+    pub fn set_codex(&mut self, codex: bool) {
+        self.codex = codex;
     }
 
     /// Whether a Telegram message is with Claude now.
@@ -253,9 +261,15 @@ impl BridgeCore {
         }
         let Some(p) = self.in_flight.take() else { return };
         if usage_limit && p.attempts < MAX_ATTEMPTS {
+            let lower = text.to_lowercase();
+            let why = if lower.contains("authenticate") || lower.contains("/login") || lower.contains("api key") {
+                "This account's sign-in has expired."
+            } else {
+                "This account hit its usage limit."
+            };
             actions.push(Action::Send {
                 chat_id: p.chat_id,
-                text: "This account hit its usage limit. Switching accounts and trying again…".to_string(),
+                text: format!("{} Switching accounts and trying again…", why),
             });
             actions.push(Action::AutoSwitch);
             self.waiting_switch = true;
@@ -263,11 +277,12 @@ impl BridgeCore {
             return;
         }
         let text = text.trim();
+        let (short, long) = if self.codex { ("Codex", "Codex") } else { ("Claude", "Claude Code") };
         let reply = match (success, text.is_empty()) {
             (true, false) => text.to_string(),
-            (true, true) => "Claude finished without a text reply.".to_string(),
-            (false, false) => format!("Claude Code stopped with an error:\n{}", text),
-            (false, true) => "Claude Code stopped with an error.".to_string(),
+            (true, true) => format!("{} finished without a text reply.", short),
+            (false, false) => format!("{} stopped with an error:\n{}", long, text),
+            (false, true) => format!("{} stopped with an error.", long),
         };
         actions.push(Action::Send { chat_id: p.chat_id, text: reply });
     }
@@ -284,7 +299,10 @@ impl BridgeCore {
         } else {
             actions.push(Action::Send {
                 chat_id: p.chat_id,
-                text: "Claude stopped before answering. Send the message again to retry.".to_string(),
+                text: format!(
+                    "{} stopped before answering. Send the message again to retry.",
+                    if self.codex { "Codex" } else { "Claude" }
+                ),
             });
         }
     }
@@ -485,6 +503,35 @@ mod tests {
         let actions = core.handle(done("answer"));
         assert_eq!(sent(&actions), vec!["answer"]);
         assert_eq!(delivered(&actions), vec![telegram_prompt("tester", "queued")]);
+    }
+
+    #[test]
+    fn a_codex_chats_errors_name_codex() {
+        let mut core = BridgeCore::new(true);
+        core.set_codex(true);
+        core.handle(msg(1, "hi"));
+        let actions = core.handle(Event::TurnDone { success: false, text: "You’ve hit your usage limit.".to_string(), usage_limit: false });
+        assert_eq!(sent(&actions), vec!["Codex stopped with an error:\nYou’ve hit your usage limit."]);
+        assert!(!actions.contains(&Action::AutoSwitch));
+
+        // A Codex process that ends twice without answering is named too.
+        core.handle(msg(2, "again"));
+        core.handle(Event::ProcessExited);
+        let actions = core.handle(Event::ProcessExited);
+        assert_eq!(sent(&actions), vec!["Codex stopped before answering. Send the message again to retry."]);
+    }
+
+    #[test]
+    fn an_expired_sign_in_switches_account_too() {
+        let mut core = BridgeCore::new(true);
+        core.handle(msg(1, "hi"));
+        let actions = core.handle(Event::TurnDone {
+            success: false,
+            text: "Failed to authenticate. API Error: 401 OAuth token has expired.".to_string(),
+            usage_limit: true,
+        });
+        assert!(actions.contains(&Action::AutoSwitch));
+        assert_eq!(sent(&actions), vec!["This account's sign-in has expired. Switching accounts and trying again…"]);
     }
 
     #[test]

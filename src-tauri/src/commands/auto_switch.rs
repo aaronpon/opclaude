@@ -284,6 +284,7 @@ async fn run_loop(app: AppHandle, inner: Arc<Mutex<Inner>>, generation: u64) {
                             }
                         }
                         if kind == "switch" {
+                            super::cswap::note_account_switch();
                             let _ = app.emit("autoswitch-switched", &event);
                         }
                     }

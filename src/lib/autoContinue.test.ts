@@ -6,6 +6,7 @@ import {
   continueAt,
   formatWait,
   isUsageLimitResult,
+  isLoginExpiredResult,
   usageLimitStop,
   codexResetAt,
   isCodexChat,
@@ -147,5 +148,24 @@ describe("Codex chats", () => {
     expect(isCodexChat([{ type: "system", subtype: "init", session_id: "c" }, prompt("go")])).toBe(false);
     // A Claude chat is unchanged
     expect(usageLimitStop([prompt("go"), limited])?.codex).toBe(false);
+  });
+});
+
+describe("expired sign-ins", () => {
+  // What Claude Code 2.1.346 printed after its API answered 401
+  const expired = {
+    type: "result",
+    subtype: "success",
+    is_error: true,
+    api_error_status: 401,
+    result: "Failed to authenticate. API Error: 401 OAuth token has expired. Please obtain a new token or refresh your existing token.",
+  };
+
+  test("are told apart from usage limits", () => {
+    expect(isLoginExpiredResult(expired)).toBe(true);
+    expect(isUsageLimitResult(expired)).toBe(false);
+    expect(isLoginExpiredResult({ type: "result", is_error: false, subtype: "success", result: "please run /login" })).toBe(false);
+    expect(usageLimitStop([prompt("go"), expired])).toEqual({ resetsAt: null, telegram: false, codex: false, loginExpired: true });
+    expect(usageLimitStop([prompt("go"), limited])?.loginExpired).toBeUndefined();
   });
 });

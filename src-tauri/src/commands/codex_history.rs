@@ -160,8 +160,17 @@ fn command_text(args: &Value) -> Option<String> {
         return Some(cmd.to_string());
     }
     match &args["command"] {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(parts) => Some(parts.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>().join(" ")),
+        Value::String(s) => Some(super::codex::shell_command(s)),
+        // `["bash", "-lc", "ls -la"]`: the last part is the command itself.
+        Value::Array(parts) => {
+            let parts: Vec<&str> = parts.iter().filter_map(|p| p.as_str()).collect();
+            match parts.as_slice() {
+                [shell, flag, command] if shell.ends_with("sh") && flag.starts_with('-') && flag.ends_with('c') => {
+                    Some(command.to_string())
+                }
+                _ => Some(parts.join(" ")),
+            }
+        }
         _ => None,
     }
 }
@@ -391,7 +400,8 @@ mod tests {
     fn failed_commands_and_old_shell_calls() {
         assert!(exited_with_error("Chunk ID: x\nProcess exited with code 2\nOutput:\nboom"));
         assert!(!exited_with_error("Process exited with code 0\nOutput:\n"));
-        assert_eq!(command_text(&json!({"command": ["bash", "-lc", "ls"]})).as_deref(), Some("bash -lc ls"));
+        assert_eq!(command_text(&json!({"command": ["bash", "-lc", "ls"]})).as_deref(), Some("ls"));
+        assert_eq!(command_text(&json!({"command": ["git", "status"]})).as_deref(), Some("git status"));
         assert_eq!(tool_output(&json!("plain output")), "plain output");
     }
 

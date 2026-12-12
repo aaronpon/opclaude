@@ -160,7 +160,10 @@ impl CodexTranslator {
     /// The tool call an item stands for: its name and input.
     fn tool_call(item: &Value) -> Option<(String, Value)> {
         match item["type"].as_str()? {
-            "command_execution" => Some(("Bash".to_string(), json!({ "command": item["command"] }))),
+            "command_execution" => Some((
+                "Bash".to_string(),
+                json!({ "command": shell_command(item["command"].as_str().unwrap_or("")) }),
+            )),
             "file_change" => Some(("apply_patch".to_string(), json!({ "changes": item["changes"] }))),
             "mcp_tool_call" => Some((
                 format!("mcp__{}__{}", item["server"].as_str().unwrap_or("mcp"), item["tool"].as_str().unwrap_or("tool")),
@@ -337,8 +340,34 @@ impl CodexTranslator {
     }
 }
 
+/// The command Codex ran, without the login shell it wraps every command in
+/// (`/bin/bash -lc 'ls -la'` shows as `ls -la`, as Claude Code shows it).
+pub(crate) fn shell_command(command: &str) -> String {
+    const SHELLS: [&str; 6] = ["/bin/bash -lc ", "bash -lc ", "/bin/zsh -lc ", "zsh -lc ", "/bin/sh -c ", "sh -c "];
+    let Some(rest) = SHELLS.iter().find_map(|shell| command.strip_prefix(shell)) else {
+        return command.to_string();
+    };
+    let rest = rest.trim();
+    if rest.len() >= 2 && rest.starts_with('\'') && rest.ends_with('\'') {
+        return rest[1..rest.len() - 1].replace(r"'\''", "'");
+    }
+    if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+        return rest[1..rest.len() - 1].replace(r#"\""#, "\"");
+    }
+    rest.to_string()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_commands_show_without_their_shell() {
+        assert_eq!(shell_command("/bin/bash -lc ls"), "ls");
+        assert_eq!(shell_command("bash -lc 'ls -la src'"), "ls -la src");
+        assert_eq!(shell_command(r#"/bin/zsh -lc "echo hi""#), "echo hi");
+        assert_eq!(shell_command(r"bash -lc 'echo '\''quoted'\'''"), "echo 'quoted'");
+        assert_eq!(shell_command("git status"), "git status");
+    }
+
     use super::*;
 
     fn parse(lines: &[String]) -> Vec<Value> {
@@ -378,7 +407,7 @@ mod tests {
         let call = &out[2]["message"]["content"][0];
         assert_eq!(call["type"], "tool_use");
         assert_eq!(call["name"], "Bash");
-        assert_eq!(call["input"]["command"], "bash -lc ls");
+        assert_eq!(call["input"]["command"], "ls");
         assert_eq!(call["id"], "item_1");
 
         let result = &out[3]["message"]["content"][0];

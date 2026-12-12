@@ -283,16 +283,49 @@ fn run_quick(program: &Path, args: &[&str], timeout: Duration) -> Option<(i32, S
 }
 
 /// Asks the agent whether it is signed in. Neither check sends a prompt:
+/// Whether Claude Code's settings give it credentials of their own: an
+/// `apiKeyHelper` script, or a key or cloud provider in the settings' `env`.
+/// `claude auth status` reports these as not signed in (Claude Code 2.1.346
+/// says `"authMethod": "none"` with an `apiKeyHelper`), though they work.
+pub fn claude_settings_sign_in(settings: &serde_json::Value) -> bool {
+    let set = |v: &serde_json::Value| v.as_str().map_or(false, |s| !s.trim().is_empty());
+    set(&settings["apiKeyHelper"])
+        || CLAUDE_ENV_SIGN_IN.iter().any(|k| set(&settings["env"][*k]))
+}
+
+/// Environment variables that give Claude Code credentials or another
+/// provider without `claude auth login`.
+const CLAUDE_ENV_SIGN_IN: [&str; 6] = [
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+
 /// `claude auth status` and `codex login status` exit 0 when signed in and 1
 /// when not (read from Claude Code 2.1.346 and codex-cli 0.177.3). An API key
-/// in the environment also counts.
+/// in the environment also counts, and for Claude Code credentials its
+/// settings provide (see [`claude_settings_sign_in`]).
 fn signed_in(agent: AgentId, path: &Path) -> Option<bool> {
     let env_keys: &[&str] = match agent {
-        AgentId::Claude => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+        AgentId::Claude => &CLAUDE_ENV_SIGN_IN,
         AgentId::Codex => &["CODEX_API_KEY", "OPENAI_API_KEY"],
     };
     if env_keys.iter().any(|k| std::env::var(k).map_or(false, |v| !v.is_empty())) {
         return Some(true);
+    }
+    if agent == AgentId::Claude {
+        let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".claude")));
+        let settings = config
+            .and_then(|dir| std::fs::read_to_string(dir.join("settings.json")).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        if settings.as_ref().map_or(false, claude_settings_sign_in) {
+            return Some(true);
+        }
     }
     let args: &[&str] = match agent {
         AgentId::Claude => &["auth", "status"],
@@ -588,6 +621,14 @@ mod tests {
         let exec = exec_set(&["/usr/bin/codex", "/home/u/.local/bin/codex"]);
         let found = resolve_binary("codex", "/nope:/usr/bin", &[PathBuf::from("/home/u/.local/bin")], false, &exec);
         assert_eq!(found, Some((PathBuf::from("/usr/bin/codex"), "path")));
+    }
+
+    #[test]
+    fn claude_settings_can_sign_in() {
+        assert!(claude_settings_sign_in(&serde_json::json!({ "apiKeyHelper": "cat ~/.key" })));
+        assert!(claude_settings_sign_in(&serde_json::json!({ "env": { "CLAUDE_CODE_USE_BEDROCK": "1" } })));
+        assert!(!claude_settings_sign_in(&serde_json::json!({ "apiKeyHelper": "", "env": { "OTHER": "x" } })));
+        assert!(!claude_settings_sign_in(&serde_json::json!({})));
     }
 
     #[test]

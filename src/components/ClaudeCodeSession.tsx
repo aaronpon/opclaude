@@ -637,11 +637,11 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
         const runChannel = `run-${crypto.randomUUID()}`;
 
         // The backend emits every line twice: first on the session-scoped
-        // channel, then on this prompt's own one (`runChannel`). While switching from generic to
-        // scoped listeners both can be active for a moment, so once a scoped
-        // listener has received an event on a channel, the generic listener
-        // for that channel ignores what follows (one flag per channel, so a
-        // completion event can never be skipped).
+        // channel, then on this prompt's own one (`runChannel`). Once the session
+        // is known both listeners are active, so once a scoped listener has
+        // received an event on a channel, the generic listener for that
+        // channel ignores what follows (one flag per channel, so a completion
+        // event can never be skipped).
         const scopedChannelActive = { output: false, error: false, complete: false };
 
         // Helper to attach session-specific listeners **once we are sure**
@@ -665,9 +665,18 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
             processComplete(evt.payload);
           });
 
-          // Replace existing unlisten refs with these new ones (after cleaning up)
-          unlistenRefs.current.forEach((u) => u());
-          unlistenRefs.current = [specificOutputUnlisten, specificErrorUnlisten, specificCompleteUnlisten];
+          // Keep the generic listeners too. A turn that ends within moments of
+          // its start (a quick reply, or an error such as a usage limit) can
+          // send its completion before these scoped listeners are registered:
+          // then only the generic listener gets it, and dropping that one here
+          // left the chat waiting for a reply forever. The flags above keep an
+          // event that reaches both from being handled twice.
+          unlistenRefs.current = [
+            ...unlistenRefs.current,
+            specificOutputUnlisten,
+            specificErrorUnlisten,
+            specificCompleteUnlisten,
+          ];
         };
 
         // Generic listeners (catch-all)
@@ -1302,15 +1311,26 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
     }
   };
 
-  // Cleanup event listeners and track mount state
+  // Track mount state, and let go of the event listeners when the chat
+  // really unmounts. This must not depend on the session: a new chat learns
+  // its session id while its first turn is still running, and tearing the
+  // listeners down then could lose that turn's completion, leaving the chat
+  // stuck as if a reply were still coming.
   useEffect(() => {
     isMountedRef.current = true;
-    
     return () => {
       console.log('[ClaudeCodeSession] Component unmounting, cleaning up listeners');
       isMountedRef.current = false;
       isListeningRef.current = false;
-      
+      unlistenRefs.current.forEach(unlisten => unlisten());
+      unlistenRefs.current = [];
+    };
+  }, []);
+
+  // When the chat leaves a session: record how it went and clear its
+  // checkpoint manager.
+  useEffect(() => {
+    return () => {
       // Track session completion with engagement metrics
       if (effectiveSession) {
         trackEvent.sessionCompleted();
@@ -1341,10 +1361,7 @@ export const ClaudeCodeSession: React.FC<ClaudeCodeSessionProps> = ({
           engagement_score: Math.round(engagementScore)
         });
       }
-      
-      // Clean up listeners
-      unlistenRefs.current.forEach(unlisten => unlisten());
-      unlistenRefs.current = [];
+
       
       // Clear checkpoint manager when session ends
       if (effectiveSession) {

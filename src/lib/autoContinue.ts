@@ -30,6 +30,11 @@ export interface LimitStop {
   /** The prompt came from Telegram; opcode's bridge retries those itself. */
   telegram: boolean;
   /**
+   * The account's sign-in expired rather than its usage: another cswap
+   * account can take over at once, but there is no reset to wait for.
+   */
+  loginExpired?: boolean;
+  /**
    * A Codex chat. Its limits belong to the ChatGPT account Codex signs in
    * with, so switching Claude accounts with cswap can't free it: it waits
    * for the reset Codex names.
@@ -91,6 +96,20 @@ export function isUsageLimitResult(msg: any): boolean {
   return ["usage limit", "rate limit", "hit your limit", "limit reached", "out of usage"].some((p) => text.includes(p));
 }
 
+/**
+ * A `result` that reports an account whose sign-in stopped working: HTTP 401,
+ * or Claude Code's wording for it ("Failed to authenticate. API Error: 401
+ * OAuth token has expired...", Claude Code 2.1.346). The same test as
+ * `telegram::is_login_expired` in the backend.
+ */
+export function isLoginExpiredResult(msg: any): boolean {
+  if (msg?.type !== "result") return false;
+  if (msg.is_error !== true && msg.subtype === "success") return false;
+  if (msg.api_error_status === 401) return true;
+  const text = String(msg.result ?? "").toLowerCase();
+  return ["failed to authenticate", "oauth token has expired", "please run /login", "invalid api key"].some((p) => text.includes(p));
+}
+
 /** The reset time a refused request reported, in ms. */
 function rejectedReset(msg: any): number | null {
   const info = msg?.rate_limit_info;
@@ -119,7 +138,9 @@ export function usageLimitStop(messages: any[]): LimitStop | null {
       break;
     }
   }
-  if (!result || !isUsageLimitResult(result)) return null;
+  if (!result) return null;
+  const loginExpired = !isUsageLimitResult(result) && isLoginExpiredResult(result);
+  if (!loginExpired && !isUsageLimitResult(result)) return null;
 
   let resetsAt: number | null = null;
   for (let i = turn.length - 1; i >= 0 && resetsAt === null; i--) {
@@ -133,7 +154,9 @@ export function usageLimitStop(messages: any[]): LimitStop | null {
   const codex = isCodexChat(messages);
   if (resetsAt === null && codex) resetsAt = codexResetAt(String(result.result ?? ""), Date.now());
   const prompt = start > 0 ? promptText(messages[start - 1]) ?? "" : "";
-  return { resetsAt, telegram: prompt.trimStart().startsWith("<telegram"), codex };
+  const stop: LimitStop = { resetsAt, telegram: prompt.trimStart().startsWith("<telegram"), codex };
+  if (loginExpired) stop.loginExpired = true;
+  return stop;
 }
 
 /**

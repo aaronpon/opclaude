@@ -37,3 +37,4 @@ CLAUDE.md
 .claude/
 
 .env
+e2e/artifacts/

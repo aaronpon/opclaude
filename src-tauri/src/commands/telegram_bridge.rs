@@ -29,6 +29,17 @@ use tauri::{AppHandle, Manager, State};
 use tokio::sync::mpsc;
 
 const API: &str = "https://api.telegram.org";
+
+/// The Bot API server: Telegram's, or a self-hosted `telegram-bot-api`
+/// server named in `TELEGRAM_API_BASE` (also how the end-to-end test points
+/// the bridge at a stand-in).
+fn api_base() -> String {
+    std::env::var("TELEGRAM_API_BASE")
+        .ok()
+        .map(|b| b.trim_end_matches('/').to_string())
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| API.to_string())
+}
 const POLL_TIMEOUT_SECS: u64 = 25;
 const TICK: Duration = Duration::from_secs(4);
 
@@ -158,11 +169,19 @@ pub fn notify(app: &AppHandle, event: Event) {
     }
 }
 
-/// Makes this the chat Telegram messages go to.
+/// Makes this Claude Code chat the chat Telegram messages go to.
 pub fn bind(app: &AppHandle, binding: Binding) {
+    bind_agent(app, binding, false);
+}
+
+/// Makes this chat the one Telegram messages go to; `codex` says it runs
+/// Codex.
+pub fn bind_agent(app: &AppHandle, binding: Binding, codex: bool) {
     let Some(state) = app.try_state::<BridgeState>() else { return };
     state.update_config(|c| c.binding = Some(binding));
-    state.core.lock().unwrap().set_binding(true);
+    let mut core = state.core.lock().unwrap();
+    core.set_binding(true);
+    core.set_codex(codex);
 }
 
 /// Starts the poll, action and typing loops. Call once at startup.
@@ -273,7 +292,7 @@ impl Api {
     }
 
     async fn call(&self, method: &str, body: Value) -> Result<Value, ApiError> {
-        let url = format!("{}/bot{}/{}", API, self.token, method);
+        let url = format!("{}/bot{}/{}", api_base(), self.token, method);
         let response = self
             .http
             .post(url)

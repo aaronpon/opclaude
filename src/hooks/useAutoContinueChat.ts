@@ -19,6 +19,8 @@ export interface PendingContinue {
   note?: string;
   /** A Codex chat: no cswap account switch before continuing. */
   codex?: boolean;
+  /** The account's sign-in expired, not its usage. */
+  loginExpired?: boolean;
 }
 
 /** How often a wait is checked; a timer set hours ahead drifts while the PC sleeps. */
@@ -57,6 +59,17 @@ export function useAutoContinueChat(messages: any[], isLoading: boolean, send: (
     }
     let cancelled = false;
     (async () => {
+      // Codex has one sign-in and nothing to switch to; a Claude account with
+      // an expired sign-in can only be replaced by another account, now
+      if (stop.codex && stop.loginExpired) return;
+      if (stop.loginExpired) {
+        if (stop.telegram || immediate.current >= MAX_IMMEDIATE) return;
+        const switched = await api.cswapSwitchBest().catch(() => null);
+        if (cancelled || !switched?.switched) return;
+        immediate.current += 1;
+        setPending({ at: Date.now() + 3_000, kind: "switched", note: switched.message, loginExpired: true });
+        return;
+      }
       // Codex's limits aren't Claude accounts: wait for the reset Codex names
       if (stop.codex) {
         setPending({ at: continueAt(stop.resetsAt, null, Date.now()), kind: "reset", codex: true });
