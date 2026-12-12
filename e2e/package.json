@@ -1,0 +1,12 @@
+{
+  "name": "opclaude-e2e",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end test of the opclaude app against stand-in Claude, Codex, Telegram and cswap",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "dependencies": {
+    "webdriverio": "^9"
+  }
+}
