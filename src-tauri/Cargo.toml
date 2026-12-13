@@ -1,6 +1,6 @@
 [package]
 name = "opcode"
-version = "0.1.0"
+version = "0.2.0"
 description = "opclaude: desktop app for Claude Code, based on opcode"
 authors = ["mufeedvh", "123vviekr"]
 license = "AGPL-3.0"
